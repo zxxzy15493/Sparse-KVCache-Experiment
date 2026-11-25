@@ -31,6 +31,7 @@ from transformers.utils import (
     replace_return_docstrings,
 )
 from ..cake_cache import CakeCache, CakeDecodingKVCache_LayerWise
+from ..cake_cache import initialize_decoding_evictors
 
 logger = logging.get_logger(__name__)
 
@@ -297,6 +298,9 @@ def mistral_model_forward_cake(
 
         if output_attentions:
             all_self_attns += (layer_outputs[1],)
+
+    if use_cache:
+        initialize_decoding_evictors(self.config, next_decoder_cache)
 
     hidden_states = self.norm(hidden_states)
 

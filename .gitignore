@@ -50,6 +50,10 @@ benchmarks/scbench/reports/**/*.csv
 benchmarks/scbench/reports/**/*.json
 benchmarks/scbench/reports/**/*.md
 
+
+benchmarks/memory/__pycache__/
+
+
 # Native/CUDA build products
 build/
 **/build-kv/

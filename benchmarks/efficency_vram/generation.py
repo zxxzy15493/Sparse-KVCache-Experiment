@@ -6,7 +6,7 @@ import gc
 import inspect
 import json
 import math
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import islice
 from pathlib import Path
 
@@ -35,9 +35,7 @@ SERIAL_PREFILL_CACHE_METHODS = frozenset({
     "full_attention", "snapkv", "streaming", "pyramidkv", "headkv", "adakv",
     "duo-attention", "flexprefill", "minference", "sparq", "xattention",
 })
-# 这些方法另外在 attention 模块上保存逐条样本的分数，合并 cache 之外还要合并这些张量；
-# 默认不开启，需要 --serial-prefill on 显式启用（cakekv 的逐层预算随单条样本分数变化，
-# 合并长度通常不一致，只会自动回退到批量 prefill）。
+# 这些方法另外在 attention 模块上保存逐条样本的分数，合并 cache 之外还要合并这些张量。
 SERIAL_PREFILL_STATE_METHODS = {
     "h2o": (("kv_cache", "hh_score"),),
     "keyformer": (("kv_cache", "key_score"), ("kv_cache_evictor", "key_score")),
@@ -110,6 +108,11 @@ def prepare_sample(args, model, input_length):
         model.quest_clear()
     elif args.efficiency_backend and args.method == "clusterkv":
         model.clusterkv_clear()
+    elif args.method == "cakekv":
+        # CakeKV 会在 prefill 中修改这些配置；每个 batch 都从同一状态开始。
+        layer_count = len(model.config.prefill)
+        model.config.prefill = [True] * layer_count
+        model.config.decoding_evict = [None] * layer_count
     elif args.method == "clusterkv":
         cluster_args = args._method_args
         cluster_args.nlist = max(args._base_nlist, math.ceil(input_length / 80))
@@ -138,6 +141,8 @@ def serial_prefill_mode(args, method, batch_size, native_backend=False):
     policy = getattr(args, "serial_prefill", "auto")
     if policy == "off" or batch_size < 2 or native_backend:
         return "batched"
+    if method == "cakekv":
+        return "serial" if "llama" in getattr(args, "model", "").lower() else "batched"
     if method in SERIAL_PREFILL_BATCH_ONLY_METHODS:
         return "batched"
     if method in ADAPTIVE_METHODS:
@@ -179,10 +184,21 @@ def merge_sample_caches(caches):
             values = [cache.layers[index].values for cache in caches]
             if not _mergeable(keys, values):
                 return None
-            merged_keys = _stack_batch(
-                keys, lambda position, index=index: setattr(caches[position].layers[index], "keys", None))
-            merged_values = _stack_batch(
-                values, lambda position, index=index: setattr(caches[position].layers[index], "values", None))
+            merged_keys = torch.empty(
+                (len(keys),) + tuple(keys[0].shape[1:]),
+                dtype=keys[0].dtype,
+                device=keys[0].device,
+            )
+            merged_values = torch.empty(
+                (len(values),) + tuple(values[0].shape[1:]),
+                dtype=values[0].dtype,
+                device=values[0].device,
+            )
+            for position, (key, value) in enumerate(zip(keys, values)):
+                merged_keys[position].copy_(key[0])
+                merged_values[position].copy_(value[0])
+                caches[position].layers[index].keys = None
+                caches[position].layers[index].values = None
             layer.keys = merged_keys
             layer.values = merged_values
             layer.is_initialized = True
@@ -197,26 +213,198 @@ def merge_sample_caches(caches):
             values = [cache.value_cache[index] for cache in caches]
             if not _mergeable(keys, values):
                 return None
-            merged_keys = _stack_batch(
-                keys, lambda position, index=index: caches[position].key_cache.__setitem__(index, None))
-            merged_values = _stack_batch(
-                values, lambda position, index=index: caches[position].value_cache.__setitem__(index, None))
+            merged_keys = torch.empty(
+                (len(keys),) + tuple(keys[0].shape[1:]),
+                dtype=keys[0].dtype,
+                device=keys[0].device,
+            )
+            merged_values = torch.empty(
+                (len(values),) + tuple(values[0].shape[1:]),
+                dtype=values[0].dtype,
+                device=values[0].device,
+            )
+            for position, (key, value) in enumerate(zip(keys, values)):
+                merged_keys[position].copy_(key[0])
+                merged_values[position].copy_(value[0])
+                caches[position].key_cache[index] = None
+                caches[position].value_cache[index] = None
             key_cache[index] = merged_keys
             value_cache[index] = merged_values
         return first
     return None
 
 
-def _stack_batch(parts, release=None):
-    """沿 batch 维把逐条 [1, ...] cache 张量合并成 [B, ...]，边拷贝边释放逐条张量。"""
-    merged = torch.empty((len(parts),) + tuple(parts[0].shape[1:]),
-                         dtype=parts[0].dtype, device=parts[0].device)
-    for position, part in enumerate(parts):
-        merged[position].copy_(part[0])
-        parts[position] = None
-        if release is not None:
-            release(position)
+def merge_cakekv_caches(caches):
+    """按逐层有效长度 padding CakeKV cache，供 batch decode 使用。"""
+    if not caches:
+        return None
+
+    from cakekv.cake.cake_cache import CakeCache
+
+    if any(not isinstance(cache, CakeCache) for cache in caches):
+        return None
+
+    first = caches[0]
+    layer_count = len(first.key_cache)
+    if not layer_count or any(
+        len(cache.key_cache) != layer_count or len(cache.value_cache) != layer_count
+        for cache in caches
+    ):
+        return None
+
+    layer_lengths = []
+    for cache in caches:
+        lengths = []
+        for layer_idx in range(layer_count):
+            key = cache.key_cache[layer_idx]
+            value = cache.value_cache[layer_idx]
+            if (
+                not torch.is_tensor(key)
+                or not torch.is_tensor(value)
+                or key.shape != value.shape
+                or key.shape[0] != 1
+                or key.ndim != 4
+            ):
+                return None
+            lengths.append(key.shape[-2])
+        layer_lengths.append(lengths)
+
+    for layer_idx in range(layer_count):
+        first_key = caches[0].key_cache[layer_idx]
+        first_value = caches[0].value_cache[layer_idx]
+        for cache in caches[1:]:
+            key = cache.key_cache[layer_idx]
+            value = cache.value_cache[layer_idx]
+            if (
+                key.shape[1:-2] != first_key.shape[1:-2]
+                or key.shape[-1] != first_key.shape[-1]
+                or key.device != first_key.device
+                or key.dtype != first_key.dtype
+                or value.shape[1:-2] != first_value.shape[1:-2]
+                or value.shape[-1] != first_value.shape[-1]
+                or value.device != first_value.device
+                or value.dtype != first_value.dtype
+            ):
+                return None
+
+    layer_padded_lengths = [
+        max(sample_lengths[layer_idx] for sample_lengths in layer_lengths)
+        for layer_idx in range(layer_count)
+    ]
+    padded_length = max(layer_padded_lengths)
+    batch_size = len(caches)
+    merged = first
+    for layer_idx in range(layer_count):
+        first_key = caches[0].key_cache[layer_idx]
+        first_value = caches[0].value_cache[layer_idx]
+        layer_padded_length = layer_padded_lengths[layer_idx]
+        merged_key = first_key.new_zeros(
+            (batch_size, *first_key.shape[1:-2], layer_padded_length, first_key.shape[-1])
+        )
+        merged_value = first_value.new_zeros(
+            (batch_size, *first_value.shape[1:-2], layer_padded_length, first_value.shape[-1])
+        )
+
+        for sample_idx, cache in enumerate(caches):
+            key = cache.key_cache[layer_idx]
+            value = cache.value_cache[layer_idx]
+            valid_length = layer_lengths[sample_idx][layer_idx]
+            merged_key[sample_idx, ..., :valid_length, :].copy_(key[0])
+            merged_value[sample_idx, ..., :valid_length, :].copy_(value[0])
+            cache.key_cache[layer_idx] = None
+            cache.value_cache[layer_idx] = None
+
+        merged.key_cache[layer_idx] = merged_key
+        merged.value_cache[layer_idx] = merged_value
+
+    merged._seen_tokens = max(cache._seen_tokens for cache in caches)
+    merged.pref_scores.clear()
+    merged.evict_scores.clear()
+    merged.layer_budget.clear()
+    merged.serial_layer_lengths = torch.tensor(layer_lengths, dtype=torch.int32).T.contiguous()
+    merged.serial_layer_padded_lengths = layer_padded_lengths
+    merged.serial_padded_length = padded_length
     return merged
+
+
+def cakekv_serial_attention_mask(cache, layer_idx, sequence_length, device):
+    """为 CakeKV 的逐层 padded cache 生成 batch decode mask。"""
+    positions = torch.arange(sequence_length, device=device)
+    valid_lengths = cache.serial_layer_lengths[layer_idx, :].to(device=device)
+    mask = positions.unsqueeze(0) < valid_lengths.unsqueeze(1)
+    mask |= (positions >= cache.serial_layer_padded_lengths[layer_idx]).unsqueeze(0)
+    return mask
+
+
+@contextmanager
+def cakekv_serial_decode_runtime(model):
+    """在 benchmark 运行时给 Cake Llama 注入逐层 mask，不改 methods 实现。"""
+    core_model = getattr(model, "model", None)
+    layers = getattr(core_model, "layers", None)
+    if core_model is None or not layers:
+        raise SerialPrefillUnsupported("CakeKV 串行 prefill 仅支持 Llama decoder layers")
+
+    original_layers = []
+    for layer_idx, decoder_layer in enumerate(layers):
+        had_instance_forward = "forward" in decoder_layer.__dict__
+        instance_forward = decoder_layer.__dict__.get("forward")
+        original_forward = decoder_layer.forward
+
+        def wrap_layer_forward(original, index):
+            def forward(*args, **kwargs):
+                hidden_states = kwargs.get("hidden_states")
+                if hidden_states is None and args:
+                    hidden_states = args[0]
+                cache = kwargs.get("past_key_values")
+                if (
+                    hidden_states is not None
+                    and hidden_states.shape[1] == 1
+                    and getattr(cache, "serial_layer_lengths", None) is not None
+                ):
+                    sequence_length = cache.get_seq_length(index) + hidden_states.shape[1]
+                    kwargs["attention_mask"] = cakekv_serial_attention_mask(
+                        cache,
+                        index,
+                        sequence_length,
+                        hidden_states.device,
+                    )
+                return original(*args, **kwargs)
+
+            return forward
+
+        decoder_layer.forward = wrap_layer_forward(original_forward, layer_idx)
+        original_layers.append((decoder_layer, had_instance_forward, instance_forward))
+
+    forward = core_model.forward
+    forward_function = getattr(forward, "__func__", forward)
+    namespace = getattr(forward_function, "__globals__", None)
+    original_create_causal_mask = None
+    if namespace is not None and "create_causal_mask" in namespace:
+        original_create_causal_mask = namespace["create_causal_mask"]
+
+        def create_causal_mask(*args, **kwargs):
+            cache = kwargs.get("past_key_values")
+            input_embeds = kwargs.get("input_embeds")
+            if (
+                input_embeds is not None
+                and input_embeds.shape[1] == 1
+                and getattr(cache, "serial_layer_lengths", None) is not None
+            ):
+                return None
+            return original_create_causal_mask(*args, **kwargs)
+
+        namespace["create_causal_mask"] = create_causal_mask
+
+    try:
+        yield
+    finally:
+        if namespace is not None and original_create_causal_mask is not None:
+            namespace["create_causal_mask"] = original_create_causal_mask
+        for decoder_layer, had_instance_forward, instance_forward in reversed(original_layers):
+            if had_instance_forward:
+                decoder_layer.forward = instance_forward
+            else:
+                del decoder_layer.forward
 
 
 def _mergeable(keys, values):
@@ -277,6 +465,9 @@ class SampleStateTracker:
 
 def serial_prefill_supported(model, input_ids, attention_mask, mode, method):
     """用两条真实样本探测该方法能否合并逐条 cache；结果按进程缓存，失败返回原因。"""
+    if method == "cakekv":
+        return None
+
     key = (method, mode)
     if key in _SERIAL_PREFILL_SUPPORT:
         return _SERIAL_PREFILL_SUPPORT[key]
@@ -337,10 +528,20 @@ def generate_serial_prefill(
     logits_kwargs = logits_keep_kwargs(model)
     tracker = SampleStateTracker(model, state_paths) if state_paths else None
     adapter = adaptive_prefill_adapter(model, method)
+    serial_cakekv = method == "cakekv"
+    cake_cache_type = None
+    if serial_cakekv:
+        from cakekv.cake.cake_cache import CakeCache
+
+        cake_cache_type = CakeCache
     caches, first_tokens = [], []
     with step_context():
         # 整个 batch 的串行 prefill 记为一步，TTFT 是各条 prefill 之和。
         for index in range(batch_size):
+            if serial_cakekv:
+                layer_count = len(model.config.prefill)
+                model.config.prefill = [True] * layer_count
+                model.config.decoding_evict = [None] * layer_count
             if adapter is not None:
                 adapter.reset_sample()
             model_inputs = {
@@ -350,6 +551,8 @@ def generate_serial_prefill(
                 "cache_position": cache_position,
                 **logits_kwargs,
             }
+            if serial_cakekv:
+                model_inputs["past_key_values"] = cake_cache_type()
             if adapter is not None:
                 model_inputs = model.prepare_inputs_for_generation(**model_inputs)
             outputs = model(**model_inputs, return_dict=True)
@@ -360,11 +563,16 @@ def generate_serial_prefill(
             if tracker is not None:
                 tracker.capture(index)
             del outputs
-    cache = adapter.merge(caches) if adapter is not None else merge_sample_caches(caches)
+    if serial_cakekv:
+        cache = merge_cakekv_caches(caches)
+    else:
+        cache = adapter.merge(caches) if adapter is not None else merge_sample_caches(caches)
     caches.clear()
     del caches
     if cache is None:
         raise SerialPrefillUnsupported("逐条 prefill 的 cache 无法按 batch 维合并")
+    if serial_cakekv:
+        model.config.decoding_evict = [None] * len(model.config.prefill)
     if tracker is not None:
         tracker.merge(batch_size)
     first = torch.cat(first_tokens, dim=0).to(device)
@@ -374,8 +582,23 @@ def generate_serial_prefill(
         decode_start_callback()
     sequence = torch.cat([input_ids, first[:, None]], dim=1)
     # 手写 decode 循环需要扩展 mask；单次 forward 不会更新下一步的 mask。
-    mask = torch.cat([attention_mask, attention_mask.new_ones((batch_size, 1))], dim=1)
     for step in range(1, output_length):
+        if serial_cakekv:
+            mask = torch.cat(
+                [attention_mask, attention_mask.new_ones((batch_size, step))],
+                dim=1,
+            )
+        else:
+            if step == 1:
+                mask = torch.cat(
+                    [attention_mask, attention_mask.new_ones((batch_size, 1))],
+                    dim=1,
+                )
+            else:
+                mask = torch.cat(
+                    [mask, mask.new_ones((batch_size, 1))],
+                    dim=1,
+                )
         cache_position = torch.arange(sequence.shape[1] - 1, sequence.shape[1], device=device)
         model_inputs = model.prepare_inputs_for_generation(
             sequence,
@@ -385,6 +608,10 @@ def generate_serial_prefill(
             use_cache=True,
             **logits_kwargs,
         )
+        if serial_cakekv:
+            model_inputs["position_ids"] = cache_position.unsqueeze(0).expand(
+                batch_size, -1
+            )
         with step_context():
             outputs = model(**model_inputs, return_dict=True)
             next_tokens = outputs.logits[:, -1, :].argmax(dim=-1).to(device)
@@ -392,7 +619,6 @@ def generate_serial_prefill(
         del outputs
         if step + 1 < output_length:
             sequence = torch.cat([sequence, next_tokens[:, None]], dim=1)
-            mask = torch.cat([mask, mask.new_ones((batch_size, 1))], dim=1)
     return torch.stack(generated, dim=1)
 
 
@@ -446,6 +672,10 @@ def generate(
 
     model_kwargs = dict(attention_mask=attention_mask, use_cache=True,
                         cache_position=torch.arange(input_ids.shape[1], device=input_ids.device))
+    if method == "cakekv":
+        from cakekv.cake.cake_cache import CakeCache
+
+        model_kwargs["past_key_values"] = CakeCache()
     model_kwargs.update(logits_keep_kwargs(model))
     sequence, generated = input_ids, []
     for step in range(output_length):
@@ -455,6 +685,10 @@ def generate(
         with step_context():
             outputs = model(**model_inputs, return_dict=True)
             next_tokens = outputs.logits[:, -1, :].argmax(dim=-1).to(input_ids.device)
+        if method == "cakekv" and step == 0:
+            from cakekv.cake.cake_cache import initialize_decoding_evictors
+
+            initialize_decoding_evictors(model.config, outputs.past_key_values)
         generated.append(next_tokens)
         if step + 1 < output_length:
             model_kwargs = model._update_model_kwargs_for_generation(outputs, model_kwargs, is_encoder_decoder=False)
@@ -551,9 +785,19 @@ def run_generation(args, model, input_ids, attention_mask, devices, measured, mo
                               args.method, step_context, decode_start_callback,
                               efficiency_backend=args.efficiency_backend)
         else:
-            tokens = generate_serial_prefill(
-                model, input_ids, attention_mask, args.fixed_output_length, args.method,
-                step_context, decode_start_callback, state_paths=state_paths)
+            if args.method == "cakekv":
+                with cakekv_serial_decode_runtime(model):
+                    tokens = generate_serial_prefill(
+                        model, input_ids, attention_mask, args.fixed_output_length,
+                        args.method, step_context, decode_start_callback,
+                        state_paths=state_paths,
+                    )
+            else:
+                tokens = generate_serial_prefill(
+                    model, input_ids, attention_mask, args.fixed_output_length,
+                    args.method, step_context, decode_start_callback,
+                    state_paths=state_paths,
+                )
     return tokens, monitors
 
 

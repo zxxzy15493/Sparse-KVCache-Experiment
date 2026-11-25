@@ -24,6 +24,7 @@ from transformers.utils import logging
 logger = logging.get_logger(__name__)
 
 from ..cake_cache import CakeCache, CakeDecodingKVCache_LayerWise
+from ..cake_cache import initialize_decoding_evictors
 
 from ..utils import calculate_entropy, global_kv_len, sdpa_decode_with_form
 
@@ -391,6 +392,9 @@ def llama_model_forward_cake(
             hidden_states = layer_outputs[0]
             if output_attentions and len(layer_outputs) > 1:
                 all_self_attns += (layer_outputs[1],)
+
+    if use_cache:
+        initialize_decoding_evictors(self.config, next_decoder_cache)
 
     hidden_states = self.norm(hidden_states)
 

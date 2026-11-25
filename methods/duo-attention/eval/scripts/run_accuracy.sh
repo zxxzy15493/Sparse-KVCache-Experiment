@@ -12,7 +12,7 @@ DATASET=""
 MODEL=""
 SPARSITIES=()           # space-separated list, e.g. "0.5 0.6 0.7 0.8 0.9"
 MAX_SAMPLES=500
-SINK_SIZE=128
+SINK_SIZE=64
 RECENT_SIZE=256
 DEVICE=0
 
@@ -61,7 +61,7 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "  Optional (common):"
             echo "    --max_samples     max samples per dataset      (default: 500)"
-            echo "    --sink_size       sink token count             (default: 128)"
+            echo "    --sink_size       sink token count             (default: 64)"
             echo "    --recent_size     recent/window token count    (default: 256)"
             echo "    --device          CUDA device id               (default: 0)"
             echo ""

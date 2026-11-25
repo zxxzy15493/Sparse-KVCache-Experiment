@@ -138,6 +138,19 @@ def adaptive_qwen2Model_forward(
         )
         attn.hidden_size = getattr(attn, "hidden_size", attn.config.hidden_size)
 
+    # [attn-form ablation] compute global max head length across all layers
+    # for the uniform-padding state (ATTN_FORM=2).  This is only meaningful
+    # during decode when kv_cluster.head_lens are populated.
+    if not is_prefill:
+        global_max = 0
+        for layer in self.layers:
+            attn = layer.self_attn
+            cluster = getattr(attn, "kv_cluster", None)
+            if cluster is not None and hasattr(cluster, "head_lens") and cluster.head_lens is not None:
+                global_max = max(global_max, int(cluster.head_lens.max().item()))
+        for layer in self.layers:
+            layer.self_attn._global_max_head_len = global_max
+
     all_hidden_states = () if output_hidden_states else None
     all_self_attns = () if output_attentions else None
     next_decoder_cache = past_key_values if use_cache else None
@@ -355,15 +368,25 @@ def adaptive_qwen2_flash_attn2_forward(
             max_seqlen_q = 1
             max_seqlen_k = self.kv_cluster.max_seqlen_k
 
-            # [attn-kernel ablation switch] default (no switch) = original varlen kernel
-            # (flash_attn_varlen_func). ADAKV_SDPA_ATTN=1 switches to the de-kernelized
-            # native SDPA on dense padded per-head KV, keeping the same per-head
-            # retained-token semantics. Both branches are equivalent.
-            if os.environ.get("ADAKV_SDPA_ATTN", "0") == "1":
+            # [attn-form ablation] decode-only switch; retained tokens and their
+            # order are unchanged.
+            #   0 (default): original varlen kernel (flash_attn_varlen_func)
+            #   1:          native SDPA, each head padded to its own max length
+            #                (kernel-control: same lengths, different backend)
+            #   2:          native SDPA, all heads padded to the global max head
+            #                length across all layers (uniform form; padded slots
+            #                are masked out).  Padding is compute-only.
+            attn_form = os.environ.get("ADAKV_ATTN_FORM", "0")
+            if attn_form in ("1", "2"):
+                target_len = (
+                    getattr(self, "_global_max_head_len", None)
+                    if attn_form == "2" else None
+                )
                 attn_output = sdpa_decode_attention(
                     query_states, key_states, value_states,
                     self.kv_cluster.head_lens, self.kv_cluster.cu_klen,
                     bsz, self.num_heads, q_len, self.head_dim,
+                    target_len=target_len,
                 )
                 attn_output = attn_output.reshape(bsz, q_len, self.o_proj.in_features)
             else:

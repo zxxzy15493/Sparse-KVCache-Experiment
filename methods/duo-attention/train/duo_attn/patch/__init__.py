@@ -21,7 +21,7 @@ def _get_model_patch(model):
         family = "qwen3"
     elif "llama" in model_type:
         family = "llama"
-    elif "qwen2" in model_type:
+    elif model_type == "qwen2":
         family = "qwen2"
     elif "mistral" in model_type or "mixtral" in model_type:
         family = "mistral"
@@ -63,10 +63,10 @@ def enable_duo_attention_training(
     )
     patch, family = _get_model_patch(model)
     extra_kwargs = {}
-    if family == "qwen3":
+    if family in ("qwen2", "qwen3"):
         extra_kwargs["ffn_chunk_size"] = ffn_chunk_size
     elif ffn_chunk_size:
-        raise ValueError("FFN chunking is currently supported only for Qwen3")
+        raise ValueError("FFN chunking is currently supported only for Qwen2 and Qwen3")
     return getattr(patch, f"enable_{family}_duo_attention_training")(
         model, sink_size, recent_size, max_length,
         initial_value=initial_value,

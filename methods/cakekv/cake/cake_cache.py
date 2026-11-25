@@ -326,3 +326,27 @@ class CakeDecodingKVCache_LayerWise:
 
     def _clean_scores(self):
         self.hh_score = None
+
+
+def initialize_decoding_evictors(config, cache):
+    """在 prefill 完成后，把逐层预算保存在模型配置中供 decode 使用。"""
+    if not isinstance(cache, CakeCache):
+        return
+
+    layer_count = len(config.prefill)
+    if len(cache.layer_budget) != layer_count:
+        return
+
+    if len(config.decoding_evict) != layer_count:
+        config.decoding_evict = [None] * layer_count
+
+    for layer_idx, hh_size in enumerate(cache.layer_budget):
+        if config.decoding_evict[layer_idx] is not None:
+            continue
+
+        config.decoding_evict[layer_idx] = CakeDecodingKVCache_LayerWise(
+            hh_size=hh_size,
+            window_size=config.window_size[layer_idx],
+            k_seq_dim=2,
+            v_seq_dim=2,
+        )

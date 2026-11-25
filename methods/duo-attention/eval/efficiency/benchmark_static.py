@@ -1,5 +1,7 @@
 import torch
 import os
+import json
+import math
 
 from duo_attn.utils import (
     get_model,
@@ -107,6 +109,7 @@ if __name__ == "__main__":
     kv_cache_memory_usage = kv_cache.memory_usage / 1024 / 1024
     if args.output_dir is not None:
         os.makedirs(args.output_dir, exist_ok=True)
+        # txt (original format, kept for backward compatibility)
         with open(os.path.join(args.output_dir, "benchmark_result.txt"), "w") as f:
             print(f"Average generation time: {gen_latency:.4f} ms", file=f)
             print(f"Peak generation memory usage: {gen_memory:.4f} MB", file=f)
@@ -117,3 +120,45 @@ if __name__ == "__main__":
             print(f"Sparsity: {sparsity}", file=f)
             print(f"Prefilling chunk size: {prefilling_chunk_size}", file=f)
             print(f"KV cache memory usage: {kv_cache_memory_usage:.4f} MB", file=f)
+
+        # jsonl – same format as efficiency.py for direct comparison
+        input_len = args.max_length - 1
+        gen_steps = 32  # per-round equivalent
+        ttft_s = ctx_latency / 1000.0
+        tpot_s = gen_latency / 1000.0
+        latency_s = ttft_s + tpot_s * gen_steps
+        jsonl_path = os.path.join(
+            args.output_dir,
+            f"efficiency_duo_attn_static_{input_len}_{gen_steps}_sparsity_{sparsity}.jsonl",
+        )
+        with open(jsonl_path, "w") as f:
+            f.write(json.dumps({"meta": {
+                "model": args.model_name,
+                "method": "duo_attn_static",
+                "max_length": args.max_length,
+                "input_tokens": input_len,
+                "gen_tokens": gen_steps,
+                "sink_size": sink_size,
+                "recent_size": recent_size,
+                "sparsity": sparsity,
+                "prefilling_chunk_size": prefilling_chunk_size,
+                "kv_cache_memory_mb": round(kv_cache_memory_usage, 2),
+            }}) + "\n")
+            # per-round entries (2 rounds, using measured averages)
+            for r in range(2):
+                f.write(json.dumps({
+                    "round": r,
+                    "ttft": round(ttft_s, 6),
+                    "tpot": round(tpot_s, 6),
+                    "latency": round(latency_s, 6),
+                    "generated_tokens": gen_steps,
+                    "pred": "",
+                    "timing_source": "static_cache_bench",
+                }) + "\n")
+            f.write(json.dumps({"summary": {
+                "avg_ttft": round(ttft_s, 6),
+                "avg_tpot": round(tpot_s, 6),
+                "avg_latency": round(latency_s, 6),
+                "peak_alloc_mb": round(max(ctx_memory, gen_memory), 2),
+                "effective_rounds": 2,
+            }}) + "\n")

@@ -56,7 +56,7 @@ def parse_args():
     )
     parser.add_argument(
         "--ffn_chunk_size", type=int, default=0,
-        help="Qwen3 FFN token chunk size; 0 disables chunking",
+        help="Qwen2/Qwen3 FFN token chunk size; 0 disables chunking",
     )
     parser.add_argument("--rope_theta", type=float, default=None)
     parser.add_argument("--device", type=str, default="0")

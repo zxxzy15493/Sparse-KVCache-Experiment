@@ -207,7 +207,7 @@ for model_key in "${RULER_MODELS[@]}"; do
             --task "$task" \
             --attn_load_dir "$attn_dir" \
             --sparsity $sparsity \
-            --sink_size 128 \
+            --sink_size 64 \
             --recent_size 256
 
         if [ $? -eq 0 ]; then

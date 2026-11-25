@@ -7,7 +7,7 @@ Usage:
         --save_dir ./results/DuoAttention/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B \
         --attn_load_dir ../attn_patterns/deepseek-r1-distill-qwen-1.5b \
         --sparsity 0.5 \
-        --sink_size 128 \
+        --sink_size 64 \
         --recent_size 256
 
     Then evaluate:

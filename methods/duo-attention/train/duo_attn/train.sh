@@ -9,10 +9,10 @@ duo_model_name="$1"
 shift
 
 # Example usage:
-#   CUDA_VISIBLE_DEVICES=0,1 bash duo_attn/train.sh <model_name_or_path>
+#   CUDA_VISIBLE_DEVICES=1 NPROC_PER_NODE=1 bash duo_attn/train.sh <model_name_or_path>
 #
 # One process per visible GPU; NPROC_PER_NODE can select fewer devices.
-duo_visible_devices="${CUDA_VISIBLE_DEVICES:-0,1}"
+duo_visible_devices="${CUDA_VISIBLE_DEVICES:-1}"
 IFS=',' read -r -a duo_device_ids <<< "$duo_visible_devices"
 duo_processes="${NPROC_PER_NODE:-${#duo_device_ids[@]}}"
 if [[ ! "$duo_processes" =~ ^[1-9][0-9]*$ ]] || (( duo_processes > ${#duo_device_ids[@]} )); then

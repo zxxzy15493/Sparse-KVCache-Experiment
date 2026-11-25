@@ -45,6 +45,9 @@ def apply_rope_inplace(
         )
     if offsets.numel() == 1:
         offsets = offsets.expand(bsz).contiguous()
+    # flashinfer requires indptr and offsets to be the same dtype
+    if offsets.dtype != indptr.dtype:
+        offsets = offsets.to(indptr.dtype)
     flashinfer.rope.apply_rope_inplace(
         q,
         k,

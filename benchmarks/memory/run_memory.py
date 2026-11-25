@@ -16,7 +16,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parents[2]))
 
-from benchmarks.common import METHODS, MODEL_CHOICES, model_alias
+from benchmarks.common import METHODS, MODEL_CHOICES, model_alias, model_context_length
 from benchmarks.memory.cpu_memory import CPUMemoryMonitor
 from benchmarks.memory.reporting import write_aligned_report
 
@@ -39,29 +39,32 @@ def parse_args():
                         help=f"可选方法 {'、'.join(METHODS)}")
     parser.add_argument("--batch-sizes", "--batch-size", "--batch_size", nargs="+", type=int, default=[1])
     parser.add_argument("--context-lens", "--context-len", "--context_len", "--input-lengths",
-                        nargs="+", type=int, default=[4096])
+                        nargs="+", type=int, default=[4096, 131072])
     parser.add_argument("--data-file", type=Path, required=True, help="RULER JSONL 路径，可用 {model} 占位。")
     parser.add_argument("--output-root", type=Path, default=SCRIPT.parent / "output")
     parser.add_argument("--task", default="niah_single_1")
     parser.add_argument("--budget", type=int, default=1024)
     parser.add_argument("--output-length", type=int, default=32)
-    parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--measured-rounds", type=int, default=3)
+    parser.add_argument("--max-seq-length", type=int, default=None,
+                        help="覆盖传给加载器的 max_seq_length（pqcache 用它预分配 pinned CPU KV cache），默认取上下文长度。")
     parser.add_argument("--efficiency-backend", action="store_true", help="使用 Quest / ClusterKV 的效率后端。")
     parser.add_argument("--serial-prefill", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--cell", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if min(*args.batch_sizes, *args.context_lens, args.budget, args.output_length, args.measured_rounds) < 1:
-        parser.error("batch size、上下文长度、budget、输出长度和测量轮数必须为正数。")
-    if args.warmup < 0:
-        parser.error("预热轮数必须大于等于 0。")
+    if min(*args.batch_sizes, *args.context_lens, args.budget, args.output_length) < 1:
+        parser.error("batch size、上下文长度、budget 和输出长度必须为正数。")
+    if args.max_seq_length is not None and args.max_seq_length < 1:
+        parser.error("max_seq_length 必须为正数。")
     return args
 
 
 def make_options(args, model_name, method, batch_size, context_len):
-    max_seq_length = context_len
-    if method == "pqcache":
-        max_seq_length += max(0, args.output_length - 1024)
+    if args.max_seq_length is not None:
+        max_seq_length = args.max_seq_length
+    else:
+        max_seq_length = context_len
+        if method == "pqcache":
+            max_seq_length += max(0, args.output_length - 1024)
     return argparse.Namespace(
         model=model_name,
         method=method,
@@ -100,9 +103,9 @@ def run_cell(args, model_name, method, batch_size, context_len, phase_path):
     options = make_options(args, model_name, method, batch_size, context_len)
     alias = model_alias(model_name)
     data_file = Path(str(args.data_file).format(model=alias, model_alias=alias)).resolve()
-    sample_count = batch_size * args.measured_rounds
     with monitor.measure("data_loading"):
-        batches = inference.read_batches(data_file, batch_size, sample_count)
+        # 每个组合只跑一轮，因此只读取一个 batch。
+        batch = inference.read_batches(data_file, batch_size, batch_size)[0]
 
     with monitor.measure("model_loading"):
         model, tokenizer = load_model_and_tokenizer(options)
@@ -110,16 +113,12 @@ def run_cell(args, model_name, method, batch_size, context_len, phase_path):
 
     prefill_modes = {}
     try:
-        for index in range(1, args.warmup + 1):
-            with monitor.measure(f"warmup_{index}"):
-                inference.predict_batch(options, model, tokenizer, batches[0], input_device, devices)
-
-        for index, batch in enumerate(batches, start=1):
-            phase = f"inference_{index}"
-            with monitor.measure(phase):
-                _, prefill_modes[phase] = inference.predict_batch(
-                    options, model, tokenizer, batch, input_device, devices,
-                )
+        # 单轮推理，不区分预热轮和测试轮，这一轮同时是唯一的测量轮。
+        phase = "inference"
+        with monitor.measure(phase):
+            _, prefill_modes[phase] = inference.predict_batch(
+                options, model, tokenizer, batch, input_device, devices,
+            )
     finally:
         del model
         if options._cleanup is not None:
@@ -146,6 +145,8 @@ def run_grid(args):
     output_root.mkdir(parents=True, exist_ok=True)
     summary_path = output_root / "summary.csv"
     print(f"CPU 内存汇总表 {summary_path}", flush=True)
+    if args.max_seq_length is not None:
+        print(f"max_seq_length 覆盖为 {args.max_seq_length}", flush=True)
     failed = False
     with summary_path.open("a+", encoding="utf-8", newline="") as handle:
         # 同一输出目录的运行共用汇总表和阶段文件，先取得锁再清空汇总。
@@ -159,6 +160,12 @@ def run_grid(args):
             args.models, args.methods, args.batch_sizes, args.context_lens,
         ):
             label = f"{model_alias(model)} / {method} / batch={batch_size} / context={context_len}"
+            window = model_context_length(model)
+            if context_len > window:
+                print(f"警告 {label}：上下文长度超过模型窗口 {window}，可能导致推理失败", flush=True)
+            if args.max_seq_length is not None and args.max_seq_length < context_len:
+                print(f"警告 {label}：max_seq_length {args.max_seq_length} 小于上下文长度 {context_len}，"
+                      f"预分配缓存可能不足以容纳输入", flush=True)
             print(f"运行 {label}", flush=True)
             result = subprocess.run([
                 sys.executable, "-u", str(SCRIPT), *sys.argv[1:], "--output-root", str(output_root),
@@ -174,9 +181,9 @@ def run_grid(args):
                 relative_path = phase_file(model, method, batch_size, context_len)
                 with (output_root / relative_path).open(encoding="utf-8", newline="") as phases_handle:
                     phases = {phase["phase"]: phase for phase in csv.DictReader(phases_handle)}
-                inference = [phases[f"inference_{index}"] for index in range(1, args.measured_rounds + 1)]
-                inference_peak = max(float(phase["rss_peak_mib"]) for phase in inference)
-                inference_increase = max(float(phase["rss_peak_increase_mib"]) for phase in inference)
+                result_phase = phases["inference"]
+                inference_peak = float(result_phase["rss_peak_mib"])
+                inference_increase = float(result_phase["rss_peak_increase_mib"])
                 row.update(status="passed", model_loading_peak_mib=phases["model_loading"]["rss_peak_mib"],
                            inference_peak_mib=f"{inference_peak:.2f}",
                            inference_peak_increase_mib=f"{inference_increase:.2f}",

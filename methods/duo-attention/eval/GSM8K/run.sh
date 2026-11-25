@@ -17,7 +17,7 @@ python -u pred_duo.py \
     --save_dir ${SAVE_DIR} \
     --attn_load_dir ${ATTN_PATTERN} \
     --sparsity ${SPARSITY} \
-    --sink_size 128 \
+    --sink_size 64 \
     --recent_size 256 \
     --num_shots 8 \
     --cot_type gsm8k-cot > ${LOG_DIR}/gsm8k.log 2>&1
