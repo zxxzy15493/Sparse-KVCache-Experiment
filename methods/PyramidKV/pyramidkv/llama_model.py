@@ -472,9 +472,21 @@ def llama_flash_attn2_forward_PyramidKV(
             query_states, key_states, value_states, attention_mask, key_states.shape[1]
         )
     elif attn_form == "2":
-        attn_output = sdpa_decode_with_form(
-            query_states, key_states, value_states, attention_mask,
-            global_kv_len(past_key_value, key_states.shape[1]),
+        target_len = global_kv_len(past_key_value, key_states.shape[1])
+        if target_len > key_states.shape[1]:
+            pad = target_len - key_states.shape[1]
+            key_states = torch.cat(
+                [key_states, key_states.new_zeros(bsz, pad, self.num_heads, self.head_dim)],
+                dim=1,
+            )
+            value_states = torch.cat(
+                [value_states, value_states.new_zeros(bsz, pad, self.num_heads, self.head_dim)],
+                dim=1,
+            )
+        # Same flash_attn_func as state 0; causal=True for q_len=1 decode
+        # lets q[0] attend to k[0..target_len-1]; padded zero slots contribute 0.
+        attn_output = flash_attn_func(
+            query_states, key_states, value_states, dropout_p=dropout_rate, causal=True
         )
     else:
         attn_output = flash_attn_func(

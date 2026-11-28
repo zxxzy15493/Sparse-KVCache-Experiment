@@ -40,6 +40,47 @@ class LLM:
         self.Latency = 0
         self.TPOT = 0
 
+    def _load_checkpoint(
+        self,
+        model_class,
+        *,
+        layer_prefix="model.layers",
+        root_modules=("model.embed_tokens", "model.norm", "model.rotary_emb", "lm_head"),
+        **model_kwargs,
+    ):
+        """Use the same device placement for checkpoint loading and inference."""
+        self.num_gpus = torch.cuda.device_count() if self.device_map == "auto" else 1
+        if self.num_gpus == 0:
+            raise RuntimeError("RetroInfer requires a visible CUDA device.")
+        if self.device_map == "auto" and self.num_gpus == 1:
+            self.device_map = "cuda:0"
+
+        if self.device_map != "auto":
+            self.layer_mapping = dict.fromkeys(map(str, range(self.num_layers)), self.device_map)
+            device_map = {"": self.device_map}
+        else:
+            self.gpu_ids = list(range(self.num_gpus))
+            self.layer_interval = (self.num_layers + self.num_gpus - 1) // self.num_gpus
+            self.layer_mapping = {
+                str(index): f"cuda:{index // self.layer_interval}"
+                for index in range(self.num_layers)
+            }
+            # Map shared modules individually to avoid gathering decoder
+            # layers onto the first GPU during dispatch.
+            device_map = dict.fromkeys(root_modules, self.layer_mapping["0"])
+            device_map.update({
+                f"{layer_prefix}.{index}": device for index, device in self.layer_mapping.items()
+            })
+
+        model = model_class.from_pretrained(self.model_name, device_map=device_map, **model_kwargs)
+        if self.num_gpus > 1:
+            from accelerate.hooks import remove_hook_from_module
+
+            # RetroInfer uses the weights directly. Removing the forward hooks
+            # lets replaced projections be freed as each layer is fused.
+            remove_hook_from_module(model, recurse=True)
+        return model
+
     def layer_prefill(self, layer_idx, start_bdx, hidden_states):
         # print(f'Layer = {layer_idx}, start_bdx = {start_bdx}')
 

@@ -20,19 +20,20 @@ METHODS=(
   duo-attention
   flexprefill
   minference
-  pqcache
   quest
   retroinfer
   sparq
   xattention
   clusterkv
+  pqcache
   magicpig
 )
 
 BATCH_SIZES=(1)
-INPUT_LENGTHS=(4096 8192 16384 32768 40960 49152 65536)
+# INPUT_LENGTHS=(4096 8192 16384 32768 49152 65536)
+INPUT_LENGTHS=(81920 98304 114688 131072)
 WARMUP=1
-MEASURED_ROUNDS=3
-EXPERIMENT="qwen3"
+MEASURED_ROUNDS=2
+EXPERIMENT="qwen3_1127"
 
 run_benchmark "$@"

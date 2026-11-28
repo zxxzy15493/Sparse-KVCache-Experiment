@@ -67,8 +67,8 @@ def parse_args():
         parser.error("sparsity 必须位于 [0, 1]，且最多保留两位小数")
     if any(value < 1 for value in args.budgets + args.batch_sizes + args.input_lengths):
         parser.error("budget、batch 和输入长度必须为正数")
-    if args.warmup < 0 or args.measured_rounds < 1 or args.output_length < 2 or args.timeout_seconds <= 0:
-        parser.error("warmup≥0，轮数≥1，输出长度≥2，超时>0")
+    if args.warmup < 0 or args.measured_rounds < 1 or args.output_length < 2 or args.timeout_seconds < 0:
+        parser.error("warmup≥0，轮数≥1，输出长度≥2，超时≥0（0 表示不限制）")
     if not args.worker and (set(args.models) - set(MODEL_CHOICES) or set(args.methods) - set(METHODS)):
         parser.error("未知模型或方法")
     args.output_root = args.output_root.resolve()

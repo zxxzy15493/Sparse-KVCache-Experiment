@@ -76,6 +76,29 @@ def _resolve_kernel_backend(kernel_backend, batch_size):
     return kernel_backend
 
 
+def _attach_quest_resize(model, init_kwargs, capacity):
+    """按实际序列长度重建分页 KV 池，避免整轮 sweep 都按最长 prompt 占显存。"""
+    import gc
+
+    base_kwargs = {key: value for key, value in init_kwargs.items() if key != "max_seq_len"}
+
+    def quest_resize(max_seq_len):
+        max_seq_len = max(1, int(max_seq_len))
+        controller = getattr(model, "controller", None)
+        if controller is not None and controller.pool.max_seq_len >= max_seq_len:
+            return
+        # 先断开旧池再分配，否则新旧两份 KV 池会同时驻留并触发 OOM。
+        # 注意本地变量 controller 也持有旧池引用，必须一并删除后再分配。
+        model.controller = None
+        del controller
+        gc.collect()
+        torch.cuda.empty_cache()
+        model.quest_init(max_seq_len=max_seq_len, **base_kwargs)
+
+    model.quest_resize = quest_resize
+    model.quest_max_capacity = capacity
+
+
 def _load_efficiency_model(args, method_args, path):
     """Load the selected original single-request or native batch Quest backend."""
     from transformers import AutoConfig
@@ -109,9 +132,11 @@ def _load_efficiency_model(args, method_args, path):
         path, config=config, dtype=torch.float16, low_cpu_mem_usage=True,
         attn_implementation="eager", device_map=device,
     ).eval()
+    capacity = int(args.max_seq_length) + int(args.fixed_output_length)
     init_kwargs = dict(
         page_size=method_args.page_size,
-        max_seq_len=int(args.max_seq_length) + int(args.fixed_output_length),
+        # 加载时先按小容量分配；每条序列的实际容量由 quest_resize 在生成前设置。
+        max_seq_len=min(capacity, 8192),
         token_budget=method_args.token_budget,
     )
     if backend == "single":
@@ -119,6 +144,7 @@ def _load_efficiency_model(args, method_args, path):
     else:
         init_kwargs["batch_size"] = batch_size
     model.quest_init(**init_kwargs)
+    _attach_quest_resize(model, init_kwargs, capacity)
     method_args.resolved_kernel_backend = backend
     return model
 

@@ -116,7 +116,8 @@ def run_worker(args, command, lengths):
                             elif event["kind"] == "done":
                                 current = None
                                 started = time.monotonic()
-                if process.poll() is None and time.monotonic() - started >= args.timeout_seconds:
+                if (process.poll() is None and args.timeout_seconds > 0
+                        and time.monotonic() - started >= args.timeout_seconds):
                     stop(process)
                     if current is not None:
                         row = report.status(args, current, "timeout", reason="达到单组合超时上限；详见 worker log。", phase=phase)

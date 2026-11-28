@@ -28,12 +28,22 @@ def global_kv_len(past_key_value, cur_len):
     only used by the non-uniform vs uniform attention-form ablation.
     """
     max_len = cur_len
+    # Custom caches (e.g. CakeCache) expose key_cache as a public list.
     key_cache = getattr(past_key_value, "key_cache", None)
-    if key_cache is None:
+    if key_cache is not None:
+        for tensor in key_cache:
+            if tensor is not None:
+                max_len = max(max_len, tensor.shape[-2])
         return max_len
-    for tensor in key_cache:
-        if tensor is not None:
-            max_len = max(max_len, tensor.shape[-2])
+    # Standard transformers DynamicCache / Cache: iterate layers.
+    if hasattr(past_key_value, "__len__") and hasattr(past_key_value, "get_seq_length"):
+        for layer_idx in range(len(past_key_value)):
+            try:
+                seq_len = past_key_value.get_seq_length(layer_idx)
+                if seq_len is not None and seq_len > 0:
+                    max_len = max(max_len, seq_len)
+            except Exception:
+                pass
     return max_len
 
 

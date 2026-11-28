@@ -187,60 +187,34 @@ class Qwen3Model(LLM):
 
     def init_model(self):
         _, qwen3_for_causal_lm = _qwen3_transformers_classes()
-        hf_qwen = qwen3_for_causal_lm.from_pretrained(
-            self.model_name, config=self.config, dtype=self.dtype
-        )
+        hf_qwen = self._load_checkpoint(qwen3_for_causal_lm, config=self.config, dtype=self.dtype)
+        root_device = self.layer_mapping["0"]
 
         # Cache allocation uses this as a model-weight memory estimate.  Do
         # not retain the former 32B constant: it underestimates free memory
         # for larger models and vastly overestimates it for smaller Qwen3s.
         self.model_size_b = sum(parameter.numel() for parameter in hf_qwen.parameters()) / 1e9
 
-        self.num_gpus = torch.cuda.device_count() if self.device_map == "auto" else 1
-        if self.device_map == "auto" and self.num_gpus == 1:
-            self.device_map = "cuda:0"
-
-        if self.device_map != "auto":
-            self.layer_mapping = {
-                str(layer_idx): self.device_map for layer_idx in range(self.num_layers)
-            }
-            root_device = self.device_map
-        else:
-            self.gpu_ids = list(range(self.num_gpus))
-            self.layer_interval = (self.num_layers + self.num_gpus - 1) // self.num_gpus
-            self.layer_mapping = {
-                str(layer_idx): f"cuda:{layer_idx // self.layer_interval}"
-                for layer_idx in range(self.num_layers)
-            }
-            root_device = f"cuda:{self.gpu_ids[0]}"
-
-        self.embed_tokens = hf_qwen.model.embed_tokens.weight.detach().to(
-            root_device, non_blocking=True
-        )
-        self.lm_head = hf_qwen.lm_head.weight.detach().to(root_device, non_blocking=True)
-        self.norm_weight = hf_qwen.model.norm.weight.detach().to(
-            root_device, non_blocking=True
-        )
+        self.embed_tokens = hf_qwen.model.embed_tokens.weight.detach()
+        self.lm_head = hf_qwen.lm_head.weight.detach()
+        self.norm_weight = hf_qwen.model.norm.weight.detach()
         self.norm_variance_epsilon = hf_qwen.model.norm.variance_epsilon
 
-        self.position_ids = torch.arange(0, self.max_length).to(
-            root_device, non_blocking=True
-        )
-        self.inv_freq = hf_qwen.model.rotary_emb.inv_freq.detach().to(
-            root_device, non_blocking=True
-        )
+        self.position_ids = torch.arange(self.max_length, device=root_device)
+        self.inv_freq = hf_qwen.model.rotary_emb.inv_freq.detach().to(root_device)
         self.attention_scaling = hf_qwen.model.rotary_emb.attention_scaling
         self.cos_cache, self.sin_cache = self._set_cos_sin_cache()
         self.cos_sin_cache = torch.cat((self.cos_cache, self.sin_cache), dim=-1)
 
         self.layers = []
-        for layer_idx, hf_qwen_layer in enumerate(hf_qwen.model.layers):
+        hf_layers = hf_qwen.model.layers
+        for layer_idx in range(self.num_layers):
             layer = Qwen3Layer(
                 layer_idx, device=self.layer_mapping[str(layer_idx)]
             )
-            layer.init_layer(hf_qwen_layer)
+            layer.init_layer(hf_layers[layer_idx])
             self.layers.append(layer)
-            hf_qwen.model.layers[layer_idx] = None
+            hf_layers[layer_idx] = None
 
         del self.inv_freq, self.cos_cache, self.sin_cache, hf_qwen
         gc.collect()

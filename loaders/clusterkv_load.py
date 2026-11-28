@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -8,6 +9,16 @@ import torch
 
 from benchmarks.common import method_defaults, parse_set
 from loaders.chunked_post_ffn import enable_chunked_post_ffn
+
+
+def _offload_enabled():
+    """ClusterKV keeps its full KV cache on the host by default.
+
+    Set ``CLUSTERKV_OFFLOAD=0`` (or ``false``/``no``/``off``) to keep the whole
+    cache on the GPU instead, as in the historical efficiency numbers.
+    """
+    flag = os.environ.get("CLUSTERKV_OFFLOAD", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
 
 
 def _load_efficiency_model(args, cluster_args, path, device):
@@ -29,6 +40,7 @@ def _load_efficiency_model(args, cluster_args, path, device):
     model = ClusterKVForCausalLM.from_pretrained(
         path, config=config, torch_dtype=torch.float16, low_cpu_mem_usage=True,
     ).to(device).eval()
+    offload = _offload_enabled()
     model.clusterkv_init(
         nlist=cluster_args.nlist,
         niter=cluster_args.fit_iter,
@@ -40,7 +52,7 @@ def _load_efficiency_model(args, cluster_args, path, device):
         sink=16,
         window=320,
         window_nlist=8,
-        offload=False,
+        offload=offload,
     )
     return model
 

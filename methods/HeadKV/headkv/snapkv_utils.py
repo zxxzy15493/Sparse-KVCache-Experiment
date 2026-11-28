@@ -513,6 +513,8 @@ class ReasonSnapKVCluster():
                 path = f'{root_path}/Important_Head/head_score/DeepSeek-R1-Distill-Qwen-1.5B_retrieval.json'
             elif 'llama' in model.lower():
                 path = f'{root_path}/Important_Head/head_score/Meta-Llama-3-8B-Instruct_retrieval_heads.json'
+            elif 'qwen' in model.lower():
+                path = f'{root_path}/Important_Head/head_score/Qwen2.5-7B-Instruct_retrieval_reasoning_heads.json'
             elif 'mistral' in model.lower():
                 path = f'{root_path}/Important_Head/head_score/Mistral-7B-Instruct-v0.2_retrieval_heads.json'
             elif 'qwen' in model.lower():

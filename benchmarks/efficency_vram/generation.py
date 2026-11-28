@@ -142,7 +142,10 @@ def serial_prefill_mode(args, method, batch_size, native_backend=False):
     if policy == "off" or batch_size < 2 or native_backend:
         return "batched"
     if method == "cakekv":
-        return "serial" if "llama" in getattr(args, "model", "").lower() else "batched"
+        model_name = getattr(args, "model", "").lower()
+        is_llama = "llama" in model_name
+        is_qwen25 = "qwen2.5" in model_name or "qwen-2.5" in model_name
+        return "serial" if is_llama or is_qwen25 else "batched"
     if method in SERIAL_PREFILL_BATCH_ONLY_METHODS:
         return "batched"
     if method in ADAPTIVE_METHODS:
@@ -336,9 +339,28 @@ def cakekv_serial_attention_mask(cache, layer_idx, sequence_length, device):
     return mask
 
 
+def reset_cakekv_prefill_state(model):
+    """恢复 CakeKV 的 prefill 标记。
+
+    CakeKV 的 attention 只在 ``config.prefill[layer]`` 为真时做 prefill 阶段的
+    逐层淘汰，并在第一次 prefill 后把它置为假。benchmark 会在同一个进程里
+    反复 prefill（warmup、多轮测量、多个长度），若不重置，第二次及以后的
+    prefill 会把整段 prompt 的 KV 全量留在显存里，既会 OOM，也会让测到的
+    TTFT 不再是 CakeKV 的真实行为。
+    """
+    config = getattr(model, "config", None)
+    prefill = getattr(config, "prefill", None)
+    if prefill is None:
+        return
+    config.prefill = [True] * len(prefill)
+    decoding_evict = getattr(config, "decoding_evict", None)
+    if decoding_evict is not None:
+        config.decoding_evict = [None] * len(decoding_evict)
+
+
 @contextmanager
 def cakekv_serial_decode_runtime(model):
-    """在 benchmark 运行时给 Cake Llama 注入逐层 mask，不改 methods 实现。"""
+    """在 benchmark 运行时给 Cake Llama/Qwen2 注入逐层 mask。"""
     core_model = getattr(model, "model", None)
     layers = getattr(core_model, "layers", None)
     if core_model is None or not layers:
@@ -701,6 +723,10 @@ def generate(
 def generate_quest(model, input_ids, output_length, step_context=nullcontext,
                    decode_start_callback=None):
     """通过 Quest 原生分页 KV 模型进行贪心解码。"""
+    resize = getattr(model, "quest_resize", None)
+    if resize is not None:
+        # 分页池按本条序列的实际长度分配，避免整轮 sweep 都按最长 prompt 占显存。
+        resize(int(input_ids.shape[1]) + int(output_length))
     model.quest_clear()
     past_key_values = None
     sequence = input_ids
@@ -770,6 +796,8 @@ def verify_serial_prefill(args, model, input_ids, attention_mask, tokens):
 
 def run_generation(args, model, input_ids, attention_mask, devices, measured, mode, state_paths):
     """按 prefill 模式跑一次生成，返回 (tokens, 监控器列表)。"""
+    if args.method == "cakekv":
+        reset_cakekv_prefill_state(model)
     memory_monitor = MemoryMonitor(devices) if measured else None
     timer = EfficiencyMeter(devices, input_ids.shape[0], args.fixed_output_length) if measured else None
     monitors = [monitor for monitor in (memory_monitor, timer) if monitor is not None]

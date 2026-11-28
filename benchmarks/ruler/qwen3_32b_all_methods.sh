@@ -24,9 +24,10 @@ TASKS=(
 )
 # 每个方法只执行一次，保留当前实验顺序。
 METHODS=(
-  keyformer pqcache xattention headkv minference retroinfer
+  # keyformer pqcache xattention headkv minference retroinfer
   # full_attention topk topp clusterkv
-  # snapkv streaming quest sparq flexprefill adakv cakekv pyramidkv h2o
+  # snapkv streaming quest sparq flexprefill adakv cakekv h2o
+  pyramidkv
   # magicpig duo-attention
 )
 

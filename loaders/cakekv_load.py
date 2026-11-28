@@ -113,7 +113,9 @@ def load_model_and_tokenizer(args):
         v_seq_dim=2,
         num_heads=first_attn.num_heads,
         num_layers=n_layers,
-        use_cascading=False,
+        # 级联淘汰：每层算完分数就按已见层归一化预算淘汰，避免 prefill 期间
+        # 64 层都保留全长 KV（非级联要等最后一层分数到齐才淘汰）。
+        use_cascading=config.cascading,
     )] * n_layers
 
     if len(set(getattr(model, "hf_device_map", {}).values())) <= 1:

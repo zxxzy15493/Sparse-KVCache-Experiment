@@ -229,10 +229,28 @@ def llama_attn_forward_cake(
             key_states.shape[1], sliding_window=_sliding_window,
         )
     elif attn_form == "2":
-        attn_output = sdpa_decode_with_form(
-            query_states, key_states, value_states, attention_mask,
-            global_kv_len(past_key_value, key_states.shape[1]),
-            sliding_window=_sliding_window,
+        target_len = global_kv_len(past_key_value, key_states.shape[1])
+        if target_len > key_states.shape[1]:
+            pad = target_len - key_states.shape[1]
+            key_states = torch.cat(
+                [key_states, key_states.new_zeros(bsz, pad, self.num_heads, self.head_dim)],
+                dim=1,
+            )
+            value_states = torch.cat(
+                [value_states, value_states.new_zeros(bsz, pad, self.num_heads, self.head_dim)],
+                dim=1,
+            )
+        # Same flash_attn as state 0; causal mask handles padded zero slots.
+        attn_output = _flash_attention_forward(
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            q_len,
+            dropout=dropout_rate,
+            sliding_window=getattr(self, "sliding_window", None),
+            use_top_left_mask=getattr(self, "_flash_attn_uses_top_left_mask", False),
+            is_causal=self.is_causal,
         )
     else:
         attn_output = _flash_attention_forward(
