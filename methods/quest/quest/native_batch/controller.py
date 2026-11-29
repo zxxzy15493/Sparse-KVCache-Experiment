@@ -32,6 +32,7 @@ class NativeBatchController:
         self.plan_builds = 0
         self.layout_updates = 0
         self.query_length = 0
+        self.prefill_request = None
 
     def prepare(self, query_length, dense=False):
         self.end_forward()
@@ -77,12 +78,24 @@ class NativeBatchController:
             self.plan = None
 
     def append(self, layer, k, v):
+        if self.prefill_request is not None:
+            request = self.prefill_request
+            self.kernels.append(k.contiguous(), v.contiguous(), self.pool.data[layer], self.pool.metadata[layer],
+                                self.pool.page_ids[request],
+                                self.pool.metadata_indices.view(self.batch_size, -1)[request],
+                                self.pool.indptr[:2], self.pool.metadata_indptr[:2],
+                                self.pool.last_len, self.pool.metadata_last_len)
+            return
         self.kernels.append(k.contiguous(), v.contiguous(), self.pool.data[layer], self.pool.metadata[layer],
                             self.pool.indices, self.pool.metadata_indices, self.pool.indptr,
                             self.pool.metadata_indptr, self.pool.last_len, self.pool.metadata_last_len)
 
     def attention(self, layer, q, dense=False):
         if self.is_prefill:
+            if self.prefill_request is not None:
+                return self.kernels.prefill(q.contiguous(), self.pool.data[layer],
+                                            self.pool.page_ids[self.prefill_request],
+                                            self.pool.indptr[:2], self.query_indptr[:2], self.pool.last_len)
             return self.kernels.prefill(q.contiguous(), self.pool.data[layer], self.pool.indices,
                                         self.pool.indptr, self.query_indptr, self.pool.last_len)
         selected = self.pool.pages if dense else min(self.page_budget, self.pool.pages)
@@ -112,6 +125,7 @@ class NativeBatchController:
         return output[:, None]
 
     def clear(self):
+        self.prefill_request = None
         self.end_forward()
         self.pool.clear()
         for name in ('full_indices','scores','top_values','top_indices','top_scratch',

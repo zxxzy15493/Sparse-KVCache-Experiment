@@ -165,17 +165,25 @@ class _NativeBatchCausalLM:
             raise ValueError('This model supports inference only')
         keep = kwargs.get('num_logits_to_keep', logits_to_keep)
         try:
-            hidden = self.model.embed_tokens(input_ids)
             controller.prepare(input_ids.size(1), dense=self.skip_layers > 0)
-            for index, layer in enumerate(self.model.layers):
-                if self.skip_layers > 0 and index == self.skip_layers:
-                    controller.end_forward()
-                    controller.begin_forward(dense=False, update_tensors=False)
-                hidden = layer(hidden, controller, self.skip_layers)
+            serial_prefill = controller.is_prefill and controller.batch_size > 1
+            logits_parts = []
+            for request in range(controller.batch_size if serial_prefill else 1):
+                controller.prefill_request = request if serial_prefill else None
+                tokens = input_ids[request:request + 1] if serial_prefill else input_ids
+                hidden = self.model.embed_tokens(tokens)
+                for index, layer in enumerate(self.model.layers):
+                    if self.skip_layers > 0 and index == self.skip_layers:
+                        controller.end_forward()
+                        controller.begin_forward(dense=False, update_tensors=False)
+                    hidden = layer(hidden, controller, self.skip_layers)
+                hidden = self.model.norm(hidden)
+                hidden = hidden[:, -keep:] if isinstance(keep, int) and keep else hidden
+                logits_parts.append(self.lm_head(hidden).float())
+                del hidden
+            controller.prefill_request = None
             controller.end_forward()
-            hidden = self.model.norm(hidden)
-            hidden = hidden[:, -keep:] if isinstance(keep, int) and keep else hidden
-            logits = self.lm_head(hidden).float()
+            logits = torch.cat(logits_parts, dim=0) if serial_prefill else logits_parts[0]
         except Exception:
             self.quest_clear()
             raise
