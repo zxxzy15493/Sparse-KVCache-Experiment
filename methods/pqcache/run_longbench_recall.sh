@@ -7,7 +7,7 @@ set -e
 # bash run_recall_sweep.sh 0
 
 DEVICE=${1:-0}
-DATA_DIR="../../benchmarks/Longbench_recall"
+DATA_DIR="${RECALL_DATA_DIR:-../../benchmarks/Longbench_recall}"
 
 SEED="4321"
 COMPRESSOR="pq_search"
@@ -94,7 +94,7 @@ for MODEL in "${MODELS[@]}"; do
                 --gqa ${GQA} \
                 --sparq_mean_v_trick ${MEAN_V_TRICK} \
                 --max_iter ${MAX_ITER} \
-                --data_dir ${DATA_DIR} \
+                --data_dir "${DATA_DIR}" \
                 --datasets ${DATASET} \
                 > ${LOG_FILE} 2>&1
 

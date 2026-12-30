@@ -20,7 +20,7 @@ import math
 from xattn.src.Xattention import Xattention_prefill
 from flash_attn import flash_attn_func
 import types
-from qwen0_90_ratio import max as qwen_max
+from xattn.src.load_qwen import FastPrefillConfig, _layer_threshold
 
 # ── prompt templates ──────────────────────────────────────────────
 template_rag = open("prompts/0shot_rag.txt", encoding="utf-8").read()
@@ -64,13 +64,15 @@ def new_attention_forward(
     hidden_states: torch.Tensor,
     attention_mask: Optional[torch.Tensor] = None,
     position_ids: Optional[torch.LongTensor] = None,
-    past_key_value: Optional[Cache] = None,
+    past_key_values: Optional[Cache] = None,
     output_attentions: bool = False,
     use_cache: bool = False,
     cache_position: Optional[torch.LongTensor] = None,
     position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     **kwargs,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    past_key_value = kwargs.pop("past_key_value", past_key_values)
+
     bsz, q_len, _ = hidden_states.size()
 
     query_states = self.q_proj(hidden_states)
@@ -96,6 +98,7 @@ def new_attention_forward(
     key_states = repeat_kv(key_states, self.num_key_value_groups)
     value_states = repeat_kv(value_states, self.num_key_value_groups)
 
+    attn_weights = None
     if key_states.shape[2] == query_states.shape[2]:  # prefill
         if self.method == "xattn":
             if isinstance(self.threshold, torch.Tensor):
@@ -154,7 +157,7 @@ def new_attention_forward(
     if not output_attentions:
         attn_weights = None
 
-    return attn_output, attn_weights, past_key_value
+    return attn_output, attn_weights
 
 
 # ── model loading ─────────────────────────────────────────────────
@@ -406,6 +409,7 @@ def run_longbenchv2_pred(model, tokenizer, data, args, fout):
 
         except Exception as e:
             print(f"[Error] sample_id={item.get('_id', 'unknown')} failed: {e}")
+            raise
 
 
 # ── entry point ───────────────────────────────────────────────────
@@ -440,6 +444,7 @@ def main():
                         help="XAttention diagnostic type (recall, topkrate, or empty for normal)")
     parser.add_argument("--budget", type=float, default=0.9,
                         help="Threshold budget (0.8, 0.85, 0.9, 0.95)")
+    parser.add_argument("--threshold", type=float, default=None)
 
     args = parser.parse_args()
 
@@ -490,20 +495,24 @@ def main():
 
     model, tokenizer = load_model_and_tokenizer(args)
 
-    # ── xattention patching (qwen ratio) ──
-    # Select ratio file by budget
-    if args.budget == 0.9:
-        ratio_data = qwen_max
+    if args.method == "xattn":
+        fastprefillconfig = FastPrefillConfig(
+            p=args.budget, threshold=args.threshold, model_type=model.config.model_type
+        )
 
     for name, module in model.named_modules():
         if name.split(".")[-1] == "self_attn":
+            module.num_heads = getattr(module, "num_heads", module.config.num_attention_heads)
+            module.num_key_value_heads = getattr(module, "num_key_value_heads", module.config.num_key_value_heads)
             layer_idx = int(name.split(".")[2])
             module.method = args.method
             module.xattn_stride = args.stride
             module.xtype = args.type
             module.model_name = args.model_name
             if args.method == "xattn":
-                module.threshold = torch.tensor(ratio_data[layer_idx])
+                module.threshold = _layer_threshold(
+                    fastprefillconfig, layer_idx, model.config.num_attention_heads, torch.device("cpu")
+                )
             module.forward = types.MethodType(new_attention_forward, module)
 
     print(f"[Info] Qwen XAttention patched ({args.method}, stride={args.stride}, budget={args.budget})")

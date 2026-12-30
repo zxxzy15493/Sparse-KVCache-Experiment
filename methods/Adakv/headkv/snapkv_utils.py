@@ -43,7 +43,7 @@ def _update_flatten_view_fallback(old_flat, new_flat, head_lens):
 class DynamicCacheSplitHeadFlatten(Cache):
     def __init__(self) ->None:
         # Token wise List[]  Head wise KV List[torch.Tensor]
-        super().__init__()
+        super().__init__(layers=[])
         self.key_cache: List[torch.Tensor] = []
         self.value_cache: List[torch.Tensor] = []
         self._seen_tokens = 0
@@ -100,9 +100,14 @@ class DynamicCacheSplitHeadFlatten(Cache):
 
             assert self.key_cache[layer_idx].dim() == 2
             bs, head, seqlen, dim = key_states.shape
-            assert bs == 1 and seqlen == 1
+            # The flattened cache is ordered as [batch, head].  The CUDA
+            # updater therefore already supports multiple sequences; only
+            # multi-token decode remains unsupported by this cache format.
+            assert seqlen == 1
             head_lens = cache_kwargs["head_lens"]
             cu_klen = cache_kwargs["cu_klen"]
+            if head_lens.numel() != bs * head:
+                raise ValueError("flattened-cache metadata does not match batch and head dimensions")
 
             try:
                 import nvtx
@@ -110,13 +115,29 @@ class DynamicCacheSplitHeadFlatten(Cache):
             except Exception:
                 copy_old_rng = None
 
-            try:
-                from tiny_api_cuda import update_flatten_view
-                new_key_cache = update_flatten_view(self.key_cache[layer_idx].view(-1, dim), key_states.view(-1, dim), head_lens, cu_klen)
-                new_value_cache = update_flatten_view(self.value_cache[layer_idx].view(-1, dim), value_states.view(-1, dim), head_lens, cu_klen)
-            except ModuleNotFoundError:
+            # [memory-kernel ablation] ADAKV_PURE_TORCH_CACHE=1 forces the
+            # pure-PyTorch fallback instead of the CUDA extension (tiny_api_cuda),
+            # removing the memory/copy kernel while keeping the same per-head
+            # append semantics. Otherwise keep the original CUDA path.
+            if os.environ.get("ADAKV_PURE_TORCH_CACHE", "0") == "1":
                 new_key_cache = _update_flatten_view_fallback(self.key_cache[layer_idx].view(-1, dim), key_states.view(-1, dim), head_lens)
                 new_value_cache = _update_flatten_view_fallback(self.value_cache[layer_idx].view(-1, dim), value_states.view(-1, dim), head_lens)
+            else:
+                try:
+                    from tiny_api_cuda import update_flatten_view
+                    # The extension launches on the current CUDA device rather
+                    # than inferring it from tensors. Keep the original direct
+                    # call on the common single-GPU path.
+                    if torch.cuda.current_device() == key_states.device.index:
+                        new_key_cache = update_flatten_view(self.key_cache[layer_idx].view(-1, dim), key_states.view(-1, dim), head_lens, cu_klen)
+                        new_value_cache = update_flatten_view(self.value_cache[layer_idx].view(-1, dim), value_states.view(-1, dim), head_lens, cu_klen)
+                    else:
+                        with torch.cuda.device(key_states.device):
+                            new_key_cache = update_flatten_view(self.key_cache[layer_idx].view(-1, dim), key_states.view(-1, dim), head_lens, cu_klen)
+                            new_value_cache = update_flatten_view(self.value_cache[layer_idx].view(-1, dim), value_states.view(-1, dim), head_lens, cu_klen)
+                except ModuleNotFoundError:
+                    new_key_cache = _update_flatten_view_fallback(self.key_cache[layer_idx].view(-1, dim), key_states.view(-1, dim), head_lens)
+                    new_value_cache = _update_flatten_view_fallback(self.value_cache[layer_idx].view(-1, dim), value_states.view(-1, dim), head_lens)
 
             if copy_old_rng is not None:
                 nvtx.end_range(copy_old_rng)
@@ -127,9 +148,17 @@ class DynamicCacheSplitHeadFlatten(Cache):
         return self.key_cache[layer_idx], self.value_cache[layer_idx]
 
     def get_seq_length(self, layer_idx: Optional[int] = 0) -> int:
-        if len(self.key_cache) == 0:
+        if layer_idx >= len(self.key_cache) or self.key_cache[layer_idx] is None:
             return 0
         return self._seen_tokens
+
+    def get_usable_length(self, new_seq_length: int, layer_idx: Optional[int] = 0) -> int:
+        usable_length = self.get_seq_length(layer_idx)
+        max_length = self.get_max_cache_shape(layer_idx)
+        # Transformers 用 -1 表示无容量上限，不能据此生成负的历史长度。
+        if max_length is not None and max_length >= 0:
+            usable_length = max(0, min(usable_length, max_length - new_seq_length))
+        return usable_length
 
     def get_max_length(self) -> Optional[int]:
         return None
@@ -329,6 +358,7 @@ class AdaptiveSnapKVCluster():
         assert key_states.shape[-2] == query_states.shape[-2]
         _device = key_states.device
         bsz, num_heads, q_len, head_dim = query_states.shape
+        flat_heads = bsz * num_heads
 
         def init_metadata(num_heads, k_lens, klen_sum, max_seqlen_k):
             # init metadata
@@ -352,7 +382,7 @@ class AdaptiveSnapKVCluster():
             self.cu_head_offset = torch.arange(1, num_heads+1, dtype=torch.int32, device=_device)
 
         if q_len <= self.window_size:
-            init_metadata(num_heads, [q_len] * num_heads, q_len * num_heads, q_len)
+            init_metadata(flat_heads, [q_len] * flat_heads, q_len * flat_heads, q_len)
             # all tokens kept — selected indices = all positions
             self._selected_indices = [torch.arange(q_len, dtype=torch.long) for _ in range(num_heads)]
             return key_states.reshape(-1, head_dim), value_states.reshape(-1, head_dim)
@@ -360,7 +390,7 @@ class AdaptiveSnapKVCluster():
         attn_score = self.calcul_attn_sore(key_states,query_states)
 
         if self.base_capacity > attn_score.size(-1):
-            init_metadata(num_heads, [q_len] * num_heads, q_len * num_heads, q_len)
+            init_metadata(flat_heads, [q_len] * flat_heads, q_len * flat_heads, q_len)
             # not compress — selected indices = all positions
             self._selected_indices = [torch.arange(q_len, dtype=torch.long) for _ in range(num_heads)]
             return key_states.reshape(-1, head_dim), value_states.reshape(-1, head_dim)
@@ -387,16 +417,7 @@ class AdaptiveSnapKVCluster():
         else:
             head_adaptive_capacity = torch.ones((bsz,num_heads),device=_device,dtype = sorted_attn_score_indices.dtype) * self.base_capacity
 
-        if not hasattr(self, "_capacity_logged"):
-            self._capacity_logged = True
-            cap = head_adaptive_capacity[0].to(dtype=torch.int32, device=_device)
-            cap_min = int(cap.min().item()) if cap.numel() else 0
-            cap_max = int(cap.max().item()) if cap.numel() else 0
-            cap_mean = float(cap.float().mean().item()) if cap.numel() else 0.0
-            cap_preview = cap[:8].tolist() if cap.numel() else []
-               
-         
-        keep_k_per_head = head_adaptive_capacity[0].to(dtype=torch.int32, device=_device)
+        keep_k_per_head = head_adaptive_capacity.to(dtype=torch.int32, device=_device)
         available_k = sorted_attn_score_indices.shape[-1]
         keep_k_per_head = keep_k_per_head.clamp(min=0, max=available_k)
         max_keep = int(keep_k_per_head.max().item())
@@ -416,10 +437,8 @@ class AdaptiveSnapKVCluster():
             top_k_all = key_states[:, :, :0, :]
             top_v_all = value_states[:, :, :0, :]
 
-        assert bsz == 1
-
         # reinit varlen metadata
-        k_lens_tensor = keep_k_per_head + self.window_size
+        k_lens_tensor = (keep_k_per_head + self.window_size).reshape(-1)
         klen_sum = int(k_lens_tensor.sum().item())
         max_seqlen_k = int(k_lens_tensor.max().item())
         k_lens = k_lens_tensor
@@ -429,21 +448,21 @@ class AdaptiveSnapKVCluster():
         selected_v_all = torch.cat([top_v_all, tail_v_all], dim=2)
 
         total_slots = max_keep + self.window_size
-        slot_ids = torch.arange(total_slots, device=_device).unsqueeze(0)
-        keep_prefix_mask = slot_ids < keep_k_per_head.unsqueeze(1)
+        slot_ids = torch.arange(total_slots, device=_device).view(1, 1, -1)
+        keep_prefix_mask = slot_ids < keep_k_per_head.unsqueeze(-1)
         keep_tail_mask = slot_ids >= max_keep
         keep_mask = keep_prefix_mask | keep_tail_mask
 
-        heads_key_states = selected_k_all[0][keep_mask]
-        heads_value_states = selected_v_all[0][keep_mask]
+        heads_key_states = selected_k_all[keep_mask]
+        heads_value_states = selected_v_all[keep_mask]
 
-        init_metadata(num_heads, k_lens, klen_sum, max_seqlen_k)
+        init_metadata(flat_heads, k_lens, klen_sum, max_seqlen_k)
 
         # store actual selected positions for recall tracking
         window_start = q_len - self.window_size
         self._selected_indices = []
         for h in range(num_heads):
-            keep_k = int(keep_k_per_head[h].item())
+            keep_k = int(keep_k_per_head[0, h].item())
             if keep_k > 0:
                 h_topk = sorted_attn_score_indices[0, h, :keep_k].cpu()
             else:
@@ -520,15 +539,6 @@ class ReasonSnapKVCluster():
         min_num = (self.base_capacity - self.base_capacity // self.beta)
         self.head_capacity = torch.round(self.total_attention * total_pool_capacity + min_num).int()
 
-        if not hasattr(self, "_capacity_logged"):
-            self._capacity_logged = True
-            cap = self.head_capacity[self.layer_idx]
-            cap_min = int(cap.min().item()) if cap.numel() else 0
-            cap_max = int(cap.max().item()) if cap.numel() else 0
-            cap_mean = float(cap.float().mean().item()) if cap.numel() else 0.0
-            cap_preview = cap[:8].tolist() if cap.numel() else []
-            # print(f"[ReasonKV][L{self.layer_idx}] head_cap first8={cap_preview} min={cap_min} max={cap_max} mean={cap_mean:.2f}")
-            
     def calcul_attn_sore(self, key_states, query_states):
         bsz, num_heads, q_len, head_dim = query_states.shape
         attn_weights = torch.matmul(query_states[..., -self.window_size:, :], key_states.transpose(2, 3)) / math.sqrt(
@@ -570,6 +580,7 @@ class ReasonSnapKVCluster():
         # check if prefix phase        assert key_states.shape[-2] == query_states.shape[-2]
         _device = key_states.device
         bsz, num_heads, q_len, head_dim = query_states.shape
+        flat_heads = bsz * num_heads
 
         def init_metadata(num_heads, k_lens, klen_sum, max_seqlen_k):
             # init metadata
@@ -593,14 +604,14 @@ class ReasonSnapKVCluster():
             self.cu_head_offset = torch.arange(1, num_heads+1, dtype=torch.int32, device=_device)
 
         if q_len <= self.window_size:
-            init_metadata(num_heads, [q_len] * num_heads, q_len * num_heads, q_len)
+            init_metadata(flat_heads, [q_len] * flat_heads, q_len * flat_heads, q_len)
             self._selected_indices = [torch.arange(q_len, dtype=torch.long) for _ in range(num_heads)]
             return key_states.reshape(-1, head_dim), value_states.reshape(-1, head_dim)
 
         attn_score = self.calcul_attn_sore(key_states,query_states)
 
         if self.base_capacity > attn_score.size(-1):
-            init_metadata(num_heads, [q_len] * num_heads, q_len * num_heads, q_len)
+            init_metadata(flat_heads, [q_len] * flat_heads, q_len * flat_heads, q_len)
             # not compress
             self._selected_indices = [torch.arange(q_len, dtype=torch.long) for _ in range(num_heads)]
             return key_states.reshape(-1, head_dim), value_states.reshape(-1, head_dim)
@@ -630,10 +641,8 @@ class ReasonSnapKVCluster():
             top_k_all = key_states[:, :, :0, :]
             top_v_all = value_states[:, :, :0, :]
 
-        assert bsz == 1
-
         # reinit varlen metadata
-        k_lens_tensor = keep_k_per_head + self.window_size
+        k_lens_tensor = (keep_k_per_head + self.window_size).unsqueeze(0).expand(bsz, -1).reshape(-1)
         klen_sum = int(k_lens_tensor.sum().item())
         max_seqlen_k = int(k_lens_tensor.max().item())
         k_lens = k_lens_tensor
@@ -643,15 +652,15 @@ class ReasonSnapKVCluster():
         selected_v_all = torch.cat([top_v_all, tail_v_all], dim=2)
 
         total_slots = max_keep + self.window_size
-        slot_ids = torch.arange(total_slots, device=_device).unsqueeze(0)
-        keep_prefix_mask = slot_ids < keep_k_per_head.unsqueeze(1)
+        slot_ids = torch.arange(total_slots, device=_device).view(1, 1, -1)
+        keep_prefix_mask = slot_ids < keep_k_per_head.view(1, num_heads, 1)
         keep_tail_mask = slot_ids >= max_keep
         keep_mask = keep_prefix_mask | keep_tail_mask
 
-        heads_key_states = selected_k_all[0][keep_mask]
-        heads_value_states = selected_v_all[0][keep_mask]
+        heads_key_states = selected_k_all[keep_mask.expand(bsz, -1, -1)]
+        heads_value_states = selected_v_all[keep_mask.expand(bsz, -1, -1)]
 
-        init_metadata(num_heads, k_lens, klen_sum, max_seqlen_k)
+        init_metadata(flat_heads, k_lens, klen_sum, max_seqlen_k)
 
         # store actual selected positions for recall tracking
         window_start = q_len - self.window_size

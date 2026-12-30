@@ -279,9 +279,9 @@ def main():
       except Exception as e:
 
         print(
-          f"[WARN] get_output failed at task={task}, length={length}, index={index}, err={e}"
+          f"[Error] get_output failed at task={task}, length={length}, index={index}, err={e}"
         )
-        return None
+        raise
 
     if len(loader) == 0:
       print(f"[INFO] No samples to run for task={task}, length={length}")

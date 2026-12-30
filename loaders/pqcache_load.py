@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.common import method_defaults, model_context_length, parse_set
+from loaders.chunked_post_ffn import enable_chunked_post_ffn
 
 
 def load_model_and_tokenizer(args):
@@ -20,6 +21,7 @@ def load_model_and_tokenizer(args):
     from transformers import AutoConfig, AutoTokenizer
     from vq_method.llama31_patch import VQLlama31ForCausalLM
     from vq_method.qwen25_patch import VQQwen2ForCausalLM
+    from vq_method.qwen3_patch import VQQwen3ForCausalLM
     from vq_method.retrieval_based.pq_search import del_objects, initialize_objects
 
     method_args = Namespace(
@@ -79,6 +81,12 @@ def load_model_and_tokenizer(args):
         model_class = VQQwen2ForCausalLM
         model_name = args.model
         model_kwargs = {}
+    elif args.model.startswith("qwen3-"):
+        config = AutoConfig.from_pretrained(path)
+        tokenizer = AutoTokenizer.from_pretrained(path, use_fast=True)
+        model_class = VQQwen3ForCausalLM
+        model_name = args.model
+        model_kwargs = {}
     else:
         raise ValueError(f"PQCache does not support model '{args.model}'")
 
@@ -106,15 +114,28 @@ def load_model_and_tokenizer(args):
     config.recent_ratio = method_args.recent_ratio
 
     if method_args.compressor == "pq_search":
-        config.max_seq_len = model_context_length(args.model)
+        config.max_seq_len = max(131072, model_context_length(args.model))
         config.cache_block_size = 128
+        context_length = getattr(args, "max_seq_length", None)
+        if context_length is not None:
+            # Reserve 1024 tokens for generation and align to cache blocks; this prevents a 4K task from preallocating 128K tokens.
+            capacity = max(2048, int(context_length) + 1024)
+            config.max_seq_len = (
+                (capacity + config.cache_block_size - 1)
+                // config.cache_block_size
+                * config.cache_block_size
+            )
         config.global_cache_size = 4096
         config.cache_topk = 32
         initialize_objects(config, model=model_name)
+        # Load each shard directly onto the target device to avoid keeping a full 32B model copy alongside the pinned CPU cache.
+        model_kwargs["device_map"] = {"": str(device)}
 
     model = model_class.from_pretrained(path, torch_dtype=torch.bfloat16, config=config, **model_kwargs)
     model.patch(config)
     model = model.to(device).eval()
+    if args.model.startswith("qwen3"):
+        enable_chunked_post_ffn(model)
     args._method_args = method_args
     args._cleanup = del_objects if method_args.compressor == "pq_search" else None
     return model, tokenizer

@@ -69,13 +69,13 @@ def forward_eval(
     hidden_states: torch.Tensor,
     attention_mask: Optional[torch.Tensor] = None,
     position_ids: Optional[torch.LongTensor] = None,
-    past_key_value: Optional[Cache] = None,
+    past_key_values: Optional[Cache] = None,
     output_attentions: bool = False,
     use_cache: bool = False,
     cache_position: Optional[torch.LongTensor] = None,
     position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None, 
     **kwargs,
-  ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+  ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
       Performs a forward pass of the attention layer with optimized prefill mechanisms.
 
@@ -99,6 +99,8 @@ def forward_eval(
       - Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]: 
       The attention output tensor, attention weights (if enabled), and updated past key-value states.
     """
+
+    past_key_value = kwargs.pop("past_key_value", past_key_values)
 
     if self.fastprefillconfig.print_detail:
       start_time = time.time()
@@ -220,7 +222,7 @@ def forward_eval(
       post_attn_time = time.time() - start_time
       print(f"   Post-attention processing took: {post_attn_time:.6f} seconds")
 
-    return attn_output, None, past_key_value
+    return attn_output, None
 
 
 
@@ -295,6 +297,8 @@ def load_model(fastprefillconfig=FastPrefillConfig(),name_or_path=""):
   )
   model.eval()
   for layer in model.model.layers:
+    layer.self_attn.num_heads = getattr(layer.self_attn, "num_heads", layer.self_attn.config.num_attention_heads)
+    layer.self_attn.num_key_value_heads = getattr(layer.self_attn, "num_key_value_heads", layer.self_attn.config.num_key_value_heads)
     layer.self_attn.fastprefillconfig = fastprefillconfig
     layer.self_attn.forward = forward_eval.__get__(layer.self_attn)
   tokenizer = AutoTokenizer.from_pretrained(

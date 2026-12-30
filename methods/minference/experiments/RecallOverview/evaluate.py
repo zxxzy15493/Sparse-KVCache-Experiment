@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Evaluate recall results under ./results directory.
 
 Walks the results tree, reads each RecallOverview_*.jsonl file, and computes

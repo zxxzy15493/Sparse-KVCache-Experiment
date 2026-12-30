@@ -9,6 +9,7 @@ from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from ..cake_cache import CakeCache, CakeDecodingKVCache_LayerWise
+from ..cake_cache import initialize_decoding_evictors
 from ..utils import calculate_entropy
 
 
@@ -297,6 +298,9 @@ def chatglm_model_forward_cake(
             kv_cache=kv_cache,
             use_cache=use_cache,
         )
+
+    if use_cache:
+        initialize_decoding_evictors(self.config, kv_cache)
 
     if output_hidden_states:
         all_hidden_states = all_hidden_states + (hidden_states,)

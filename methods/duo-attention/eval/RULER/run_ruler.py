@@ -282,7 +282,7 @@ def load_model_and_tokenizer(args):
 
 
         max_capacity = args.max_capacity_prompts
-        sink_size = args.sink_size if args.sink_size is not None else 128
+        sink_size = args.sink_size if args.sink_size is not None else 64
         recent_size = args.recent_size if args.recent_size is not None else 256
 
 

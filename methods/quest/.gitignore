@@ -10,7 +10,7 @@ __pycache__/
 *-format
 # C extensions
 *.so
-
+*.gz
 # Distribution / packaging
 .Python
 *.pyc
@@ -183,3 +183,10 @@ evaluation/passkey/results
 evaluation/pg19/results
 
 *.egg-info/
+
+# Local batched CUDA extension build products
+/kernels/batchs/
+
+# Local CUDA dependency cache and reproducibility build products
+/kernels/cpm_cache/
+/quest/ops/build_repro/

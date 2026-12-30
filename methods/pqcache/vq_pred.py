@@ -399,7 +399,7 @@ def load_model_and_tokenizer(args, path, model_name, device, pp_size = 1):
         config.num_key_value_heads = config.multi_query_group_num
 
         # num layers
-        config.num_hidden_layers = config.num_hidden_layers
+        config.num_hidden_layers = config.num_layers
 
         # seq length
         config.max_position_embeddings = config.seq_length

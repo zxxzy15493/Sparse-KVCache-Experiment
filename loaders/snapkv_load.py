@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.common import method_defaults, parse_set
+from loaders.chunked_post_ffn import enable_chunked_post_ffn
 
 
 def load_model_and_tokenizer(args):
@@ -16,7 +17,7 @@ def load_model_and_tokenizer(args):
         sys.path.insert(0, str(snapkv_root))
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from snapkv.monkeypatch.monkeypatch import replace_llama, replace_qwen, replace_glm
+    from snapkv.monkeypatch.monkeypatch import replace_llama, replace_qwen, replace_qwen3, replace_glm
 
     method_args = Namespace(
         max_capacity_prompt=1024,
@@ -38,6 +39,8 @@ def load_model_and_tokenizer(args):
 
     replace_llama()
     replace_qwen()
+    if "qwen3" in model_name.lower():
+        replace_qwen3()
 
     tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -54,7 +57,9 @@ def load_model_and_tokenizer(args):
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
 
-    model = model.to(device).eval()
+    if len(set(getattr(model, "hf_device_map", {}).values())) <= 1:
+        model.to(device)
+    model.eval()
 
     layers = _get_model_layers(model)
     n_layers = len(layers)
@@ -79,6 +84,8 @@ def load_model_and_tokenizer(args):
 
     args._method_args = method_args
     args._cleanup = None
+    enable_chunked_post_ffn(model)
+
     return model, tokenizer
 
 

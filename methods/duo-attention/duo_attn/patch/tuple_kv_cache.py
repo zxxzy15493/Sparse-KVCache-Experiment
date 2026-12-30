@@ -3,15 +3,10 @@ from typing import Optional, Tuple
 import torch
 import torch.functional as F
 
-from transformers.models.llama.modeling_llama import (
-    LlamaForCausalLM,
-    CausalLMOutputWithPast,
-    List,
-    Union,
-    CrossEntropyLoss,
-    BaseModelOutputWithPast,
-    apply_rotary_pos_emb,
-)
+from transformers.models.llama.modeling_llama import LlamaForCausalLM, apply_rotary_pos_emb
+from transformers.modeling_outputs import CausalLMOutputWithPast, BaseModelOutputWithPast
+from torch.nn import CrossEntropyLoss
+from typing import List, Union
 from transformers.models.mistral.modeling_mistral import (
     MistralForCausalLM,
 )
@@ -488,12 +483,16 @@ def old_llama_decoder_layer_forward(
         use_cache=use_cache,
         padding_mask=padding_mask,
     )
+    if residual.device != hidden_states.device:
+        residual = residual.to(hidden_states.device)
     hidden_states = residual + hidden_states
 
     # Fully Connected
     residual = hidden_states
     hidden_states = self.post_attention_layernorm(hidden_states)
     hidden_states = self.mlp(hidden_states)
+    if residual.device != hidden_states.device:
+        residual = residual.to(hidden_states.device)
     hidden_states = residual + hidden_states
 
     outputs = (hidden_states,)

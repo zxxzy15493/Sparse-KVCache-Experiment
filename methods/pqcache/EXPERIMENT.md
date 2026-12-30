@@ -7,6 +7,10 @@ Method aliases: **full** = `original`, **topk(query per kv head)** = `no_drop_lb
 Measures overall task accuracy across LongBench and RULER for full attention,
 TopK, TopP, and PQCache.
 
+The PQCache LongBench sweep includes GLM-4-9B (`glm-9b`), configured in
+`config/model2path.json`; GLM generation compatibility is implemented in
+`vq_method/glm_patch.py`.
+
 ```bash
 cd methods/pqcache
 bash run_longbench_overview.sh

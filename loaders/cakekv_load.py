@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.common import method_defaults, parse_set
+from loaders.chunked_post_ffn import enable_chunked_post_ffn
 
 
 def load_model_and_tokenizer(args):
@@ -25,6 +26,7 @@ def load_model_and_tokenizer(args):
         replace_flashllama_attn_with_cakeattn,
         replace_flashmistral_attn_with_cakeattn,
         replace_flashqwen2_attn_with_cakeattn,
+        replace_flashqwen3_attn_with_cakeattn,
         replace_chatglm_attn_with_cakeattn,
     )
     from cakekv.cake.utils import CompressConfig
@@ -48,6 +50,8 @@ def load_model_and_tokenizer(args):
         replace_flashllama_attn_with_cakeattn()
     elif "mistral" in model_name:
         replace_flashmistral_attn_with_cakeattn()
+    elif "qwen3" in model_name.lower():
+        replace_flashqwen3_attn_with_cakeattn()
     elif "qwen" in model_name:
         replace_flashqwen2_attn_with_cakeattn()
 
@@ -72,13 +76,25 @@ def load_model_and_tokenizer(args):
 
     layers = _get_model_layers(model)
     n_layers = len(layers)
+    # Transformers 4.57 keeps the head dimensions on config and removes the
+    # corresponding legacy fields from attention modules used by CakeKV.
+    for layer in layers:
+        attn = layer.self_attn
+        attn.num_heads = getattr(attn, "num_heads", attn.config.num_attention_heads)
+        attn.num_key_value_heads = getattr(
+            attn, "num_key_value_heads", getattr(attn.config, "num_key_value_heads", attn.num_heads)
+        )
+        attn.num_key_value_groups = getattr(
+            attn, "num_key_value_groups", attn.num_heads // attn.num_key_value_heads
+        )
+        attn.hidden_size = getattr(attn, "hidden_size", attn.config.hidden_size)
 
     if not isinstance(window_size, list):
         window_size = [window_size] * n_layers
     if not isinstance(key_size, list):
         key_size = [key_size] * n_layers
 
-    config = CompressConfig(compress=True, cascading=False, cache_size=cache_size, window_size=window_size[0], hyper=[1.0, 1.0, 200.0])
+    config = CompressConfig(compress=True, cascading=True, cache_size=cache_size, window_size=window_size[0], hyper=[1.0, 1.0, 200.0])
     model.config.compress_config = config
     model.config.window_size = window_size
     model.config.key_size = key_size
@@ -97,13 +113,20 @@ def load_model_and_tokenizer(args):
         v_seq_dim=2,
         num_heads=first_attn.num_heads,
         num_layers=n_layers,
-        use_cascading=False,
+        # Cascading eviction normalizes the budget over layers seen so far and evicts after each layer's scores are computed.
+        # This avoids retaining full-length KV for all 64 layers during prefill; non-cascading eviction must wait for
+        # scores from the final layer before evicting.
+        use_cascading=config.cascading,
     )] * n_layers
 
-    model = model.to(device).eval()
+    if len(set(getattr(model, "hf_device_map", {}).values())) <= 1:
+        model.to(device)
+    model.eval()
 
     args._method_args = method_args
     args._cleanup = None
+    enable_chunked_post_ffn(model)
+
     return model, tokenizer
 
 

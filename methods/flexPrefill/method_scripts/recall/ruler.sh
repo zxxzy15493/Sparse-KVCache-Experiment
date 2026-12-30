@@ -1,3 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 # cd to algorithm root (method_scripts/../../)
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 

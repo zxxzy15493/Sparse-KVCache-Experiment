@@ -13,13 +13,15 @@ from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM
 
 
 def patch_llama_flash_attention_no_repeat_kv():
+    from transformers.models.llama import modeling_llama
+
+    attention_class = getattr(modeling_llama, "LlamaFlashAttention2", None)
+    if attention_class is None:
+        return False
+
     from transformers.cache_utils import StaticCache
     from transformers.modeling_flash_attention_utils import _flash_attention_forward
-    from transformers.models.llama import modeling_llama
-    from transformers.models.llama.modeling_llama import (
-        LlamaFlashAttention2,
-        apply_rotary_pos_emb,
-    )
+    from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
     hf_logger = modeling_llama.logger
 
@@ -114,16 +116,19 @@ def patch_llama_flash_attention_no_repeat_kv():
 
         return attn_output, attn_weights, past_key_value
 
-    LlamaFlashAttention2.forward = forward
+    attention_class.forward = forward
+    return True
 
 
 def patch_qwen2_flash_attention_no_repeat_kv():
-    from transformers.modeling_flash_attention_utils import _flash_attention_forward
     from transformers.models.qwen2 import modeling_qwen2
-    from transformers.models.qwen2.modeling_qwen2 import (
-        Qwen2FlashAttention2,
-        apply_rotary_pos_emb,
-    )
+
+    attention_class = getattr(modeling_qwen2, "Qwen2FlashAttention2", None)
+    if attention_class is None:
+        return False
+
+    from transformers.modeling_flash_attention_utils import _flash_attention_forward
+    from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb
 
     hf_logger = modeling_qwen2.logger
 
@@ -246,17 +251,30 @@ def patch_qwen2_flash_attention_no_repeat_kv():
 
         return attn_output, attn_weights, past_key_value
 
-    Qwen2FlashAttention2.forward = forward
+    attention_class.forward = forward
+    return True
 
 
 def patch_flash_attention_by_model_name(model_name):
     model_name = model_name.lower()
     if "qwen" in model_name:
-        patch_qwen2_flash_attention_no_repeat_kv()
-        print("Patched Qwen2FlashAttention2.forward: no repeat_kv before flash.", flush=True)
+        patched = patch_qwen2_flash_attention_no_repeat_kv()
+        if patched:
+            print("Patched Qwen2FlashAttention2.forward: no repeat_kv before flash.", flush=True)
+        else:
+            print(
+                "Using the Transformers Qwen2 attention backend with grouped KV heads.",
+                flush=True,
+            )
     elif "llama" in model_name:
-        patch_llama_flash_attention_no_repeat_kv()
-        print("Patched LlamaFlashAttention2.forward: no repeat_kv before flash.", flush=True)
+        patched = patch_llama_flash_attention_no_repeat_kv()
+        if patched:
+            print("Patched LlamaFlashAttention2.forward: no repeat_kv before flash.", flush=True)
+        else:
+            print(
+                "Using the Transformers Llama attention backend with grouped KV heads.",
+                flush=True,
+            )
 
 
 def parse_int_list(values):

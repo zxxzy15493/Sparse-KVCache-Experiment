@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 
 from benchmarks.common import method_defaults, parse_set
+from loaders.chunked_post_ffn import enable_chunked_post_ffn
 
 
 def load_model_and_tokenizer(args):
@@ -14,9 +15,12 @@ def load_model_and_tokenizer(args):
     adakv_root = Path(__file__).resolve().parents[1] / "methods" / "Adakv"
     if str(adakv_root) not in sys.path:
         sys.path.insert(0, str(adakv_root))
+    adakv_cuda = adakv_root / "csrc"
+    if str(adakv_cuda) not in sys.path:
+        sys.path.insert(0, str(adakv_cuda))
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from headkv.monkeypatch import replace_llama, replace_qwen2, replace_chatglm
+    from headkv.monkeypatch import replace_llama, replace_qwen2, replace_qwen3, replace_chatglm
 
     method_args = Namespace(
         window_size=32, kernel_size=7, pooling="maxpool",
@@ -33,7 +37,10 @@ def load_model_and_tokenizer(args):
     device = torch.device(args.device)
 
     replace_llama("AdativeKV")
-    replace_qwen2("AdativeKV")
+    if "qwen3" in model_name.lower():
+        replace_qwen3("AdativeKV")
+    else:
+        replace_qwen2("AdativeKV")
 
     tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -50,7 +57,9 @@ def load_model_and_tokenizer(args):
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
 
-    model = model.to(device).eval()
+    if len(set(getattr(model, "hf_device_map", {}).values())) <= 1:
+        model.to(device)
+    model.eval()
 
     layers = _get_model_layers(model)
     n_layers = len(layers)
@@ -75,6 +84,8 @@ def load_model_and_tokenizer(args):
 
     args._method_args = method_args
     args._cleanup = None
+    enable_chunked_post_ffn(model)
+
     return model, tokenizer
 
 

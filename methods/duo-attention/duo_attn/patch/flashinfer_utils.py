@@ -17,7 +17,6 @@ def flashinfer_rmsnorm_forward(self, hidden_states):
 
 
 def enable_flashinfer_rmsnorm(model):
-    print("Replacing RMSNorm with Flashinfer's RMSNorm")
     for name, module in model.named_modules():
         if isinstance(module, LlamaRMSNorm):
             module.forward = types.MethodType(flashinfer_rmsnorm_forward, module)
@@ -45,6 +44,9 @@ def apply_rope_inplace(
         )
     if offsets.numel() == 1:
         offsets = offsets.expand(bsz).contiguous()
+    # flashinfer requires indptr and offsets to be the same dtype
+    if offsets.dtype != indptr.dtype:
+        offsets = offsets.to(indptr.dtype)
     flashinfer.rope.apply_rope_inplace(
         q,
         k,

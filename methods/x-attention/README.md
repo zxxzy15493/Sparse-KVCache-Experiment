@@ -48,7 +48,7 @@ conda install -y nvidia/label/cuda-12.4.0::cuda-toolkit
 conda install -y nvidia::cuda-cudart-dev
 conda install -y pytorch torchvision torchaudio pytorch-cuda=12.4 -c pytorch -c nvidia
 
-pip install transformers==4.46 accelerate sentencepiece minference datasets wandb zstandard matplotlib huggingface_hub==0.23.2 torch torchaudio torchvision xformers  vllm==0.6.3.post1 vllm-flash-attn==2.6.1
+pip install transformers==4.57.1 accelerate sentencepiece minference datasets wandb zstandard matplotlib torch torchaudio torchvision xformers
 pip install tensor_parallel==2.0.0
 
 pip install ninja packaging
@@ -88,6 +88,26 @@ v = torch.randn((bsz,heads,seq_len,dim),dtype=torch.bfloat16).to("cuda")
 attention_output = Xattention_prefill(query_states=q,key_states=k,value_states=v,stride=16,block_size=128,use_triton=True,chunk_size=2048)
 attention_output
 ```
+
+### Qwen3 Threshold Calibration
+
+Resume calibration from `methods/x-attention` in an environment with the required dependencies installed:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 DEVICE_MAP=balanced RESUME_CHUNKS=true \
+bash threshold/train_scripts/run_qwen3_threshold_both.sh 0.85 0.90 0.95
+```
+
+The scheduling script skips existing, nonempty final threshold files and reuses valid chunks in each `*_parts/` directory.
+By default, calibration processes the dense MLP in token chunks with `MLP_CHUNK_SIZE=4096`, avoiding the allocation of
+`[batch, sequence, intermediate_size]` activations for the entire long input at once. MLP computations are independent
+across tokens, so chunking preserves the full text and the existing threshold calculation.
+Set `MLP_CHUNK_SIZE=2048` to further reduce peak memory usage, or `0` to disable chunking.
+`HEAD_CHUNK_SIZE` (default: 4) controls the number of attention heads calibrated at once, while `ESTIMATE_CHUNK_SIZE`
+(default: 16384) controls the chunk length used for estimation.
+`RESERVE_MEMORY_GIB` (default: 8) reserves activation memory on each GPU during loading only; it cannot prevent other
+processes from increasing their GPU memory usage during execution.
+
 ## Demo
 After setting up the environment, you can run the following script to execute Xattention demo on the `gradientai/Llama-3-8B-Instruct-Gradient-1048k` model. The demo is designed to run on a single A100 GPU and supports a context length of up to 4.3 million tokens.
 

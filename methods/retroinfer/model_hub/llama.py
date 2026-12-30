@@ -83,63 +83,29 @@ class LlamaModel(LLM):
         return freqs.cos()*self.attention_scaling, freqs.sin()*self.attention_scaling
 
     def init_model(self):
-        hf_llama = LlamaForCausalLM.from_pretrained(self.model_name, torch_dtype=self.dtype)
+        hf_model = self._load_checkpoint(LlamaForCausalLM, torch_dtype=self.dtype)
+        root_device = self.layer_mapping["0"]
 
-        self.num_gpus = torch.cuda.device_count() if self.device_map == 'auto' else 1
-        if self.device_map == 'auto' and self.num_gpus == 1:
-            self.device_map = 'cuda:0'
-        
-        if self.device_map != "auto":   # single GPUs
-            self.layer_mapping = {}
-            for ldx in range(0, self.num_layers):
-                self.layer_mapping.update({str(ldx): self.device_map})
+        self.embed_tokens = hf_model.model.embed_tokens.weight.detach()
+        self.lm_head = hf_model.lm_head.weight.detach()
+        self.norm_weight = hf_model.model.norm.weight.detach()
+        self.norm_variance_epsilon = hf_model.model.norm.variance_epsilon
 
-            self.embed_tokens = hf_llama.model.embed_tokens.weight.detach().to(self.device_map, non_blocking=True)
-            self.lm_head = hf_llama.lm_head.weight.detach().to(self.device_map, non_blocking=True)
+        self.position_ids = torch.arange(self.max_length, device=root_device)
+        self.inv_freq = hf_model.model.rotary_emb.inv_freq.detach().to(root_device)
+        self.attention_scaling = hf_model.model.rotary_emb.attention_scaling
+        self.cos_cache, self.sin_cache = self._set_cos_sin_cache()
+        self.cos_sin_cache = torch.cat((self.cos_cache, self.sin_cache), dim=-1)
 
-            self.norm_weight = hf_llama.model.norm.weight.detach().to(self.device_map, non_blocking=True)
-            self.norm_variance_epsilon = hf_llama.model.norm.variance_epsilon
+        self.layers = []
+        hf_layers = hf_model.model.layers
+        for index in range(self.num_layers):
+            layer = LlamaLayer(index, device=self.layer_mapping[str(index)])
+            layer.init_layer(hf_layers[index])
+            self.layers.append(layer)
+            hf_layers[index] = None
 
-            self.position_ids = torch.arange(0, self.max_length).to(self.device_map, non_blocking=True)
-            self.inv_freq = hf_llama.model.rotary_emb.inv_freq.detach().to(self.device_map, non_blocking=True)
-            self.attention_scaling = hf_llama.model.rotary_emb.attention_scaling
-            self.cos_cache, self.sin_cache = self._set_cos_sin_cache()
-            self.cos_sin_cache = torch.cat((self.cos_cache, self.sin_cache), dim=-1)
-
-            self.layers = []
-            for idx, hf_llama_layer in enumerate(hf_llama.model.layers):
-                llama_layer = LlamaLayer(idx, device=self.device_map)
-                llama_layer.init_layer(hf_llama_layer)
-                self.layers.append(llama_layer)
-                hf_llama.model.layers[idx] = None
-
-        else:                         # multi GPUs
-            self.gpu_ids = list(range(self.num_gpus))
-            self.layer_interval = (self.num_layers + self.num_gpus - 1) // self.num_gpus
-            self.layer_mapping = {}
-            for ldx in range(0, self.num_layers):
-                self.layer_mapping.update({str(ldx): f'cuda:{ldx // self.layer_interval}'})
-
-            self.embed_tokens = hf_llama.model.embed_tokens.weight.detach().to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
-            self.lm_head = hf_llama.lm_head.weight.detach().to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
-
-            self.norm_weight = hf_llama.model.norm.weight.detach().to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
-            self.norm_variance_epsilon = hf_llama.model.norm.variance_epsilon
-
-            self.position_ids = torch.arange(0, self.max_length).to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
-            self.inv_freq = hf_llama.model.rotary_emb.inv_freq.detach().to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
-            self.attention_scaling = hf_llama.model.rotary_emb.attention_scaling
-            self.cos_cache, self.sin_cache = self._set_cos_sin_cache()
-            self.cos_sin_cache = torch.cat((self.cos_cache, self.sin_cache), dim=-1)
-
-            self.layers = []
-            for ldx, hf_llama_layer in enumerate(hf_llama.model.layers):
-                llama_layer = LlamaLayer(ldx, device=self.layer_mapping[str(ldx)])
-                llama_layer.init_layer(hf_llama_layer)
-                self.layers.append(llama_layer)
-                hf_llama.model.layers[ldx] = None
-
-        del self.inv_freq, self.cos_cache, self.sin_cache
+        del self.inv_freq, self.cos_cache, self.sin_cache, hf_model
         gc.collect()
         torch.cuda.empty_cache()
 

@@ -1,4 +1,3 @@
-#!/bin/bash
 # Usage examples:
 #   bash gsm8k_run.sh deepseek-r1-distill-qwen-1.5b
 #   bash gsm8k_run.sh llama-3.1-8b

@@ -6,8 +6,8 @@ This repository contains the code and experimental artifacts for a systematic em
 
 | Date | Update |
 | --- | --- |
-| 20260727 | Uploaded the initial code. |
-|  |  |
+| 20261230 | Updated the efficiency, GPU memory, and CPU memory benchmarks, revised some implementations, and updated the technical report for the revision. |
+| 20260727 | Released the initial code. |
 
 ## Supported Methods and Models
 
@@ -28,16 +28,32 @@ The unified entry points use the following model abbreviations:
 | `llama-3.1-8b` | `meta-llama/Llama-3.1-8B-Instruct` |
 | `qwen-2.5-7b` | `Qwen/Qwen2.5-7B-Instruct` |
 | `qwen-2.5-7b-1m` | `Qwen/Qwen2.5-7B-Instruct-1M` |
+| `qwen3-32b` | `Qwen/Qwen3-32B` |
 | `glm-4-9b-1m` | `zai-org/glm-4-9b-chat-1m` |
 | `ds-qwen-1.5b` | `deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B` |
 
-See [ENVIRONMENT.md](ENVIRONMENT.md) for environment setup and [PRE_AND_TRAIN.md](PRE_AND_TRAIN.md) for data preparation and pre-training. After setup, activate the environment with:
+## Environment and Quick Start
+
+The reference environment uses Linux, an NVIDIA GPU, Python 3.12, CUDA 12.8, PyTorch 2.8, and Transformers 4.57.1. Follow the [base environment guide](ENVIRONMENT.md#base-environment) to install dependencies and FlashAttention. Then activate the environment from the repository root.
 
 ```bash
 conda activate kv
 ```
 
-To override the default Hugging Face model location with a local path, use only [`benchmarks/local_paths.json`](benchmarks/local_paths.json).
+Before downloading `meta-llama/Llama-3.1-8B-Instruct`, request access on Hugging Face, accept the license, and run `hf auth login`. See [Editable Install](ENVIRONMENT.md#editable-install) for FlexPrefill, XAttention, Quest, and SparQ. Follow the [method setup guide](ENVIRONMENT.md#additional-method-setup) for extensions and dependencies required by Quest, ClusterKV, PQCache, XAttention, MInference, AdaKV, HeadKV, MagicPIG, and RetroInfer. See [PRE_AND_TRAIN.md](PRE_AND_TRAIN.md) for data preparation and preselection.
+
+
+### Single-Input Inference
+
+Run Full Attention on a single input and save the result as JSON.
+
+```bash
+python infer.py \
+  --model qwen-2.5-7b --method full_attention --device cuda:0 \
+  --input '1 + 1 =' --max-new-tokens 16 --output outputs/quickstart/infer.json
+```
+
+Use `--input-file <path>` to read the input from a text file.
 
 ## Codebase Architecture
 
@@ -47,7 +63,6 @@ Sparse-KVCache-Experiment/
 ├── ENVIRONMENT.md            # Environment setup
 ├── PRE_AND_TRAIN.md          # Dataset preparation and preselection
 ├── infer.py                  # Unified single-input inference entry point
-├── run.sh                    # Examples for invoking infer.py
 ├── method_configs/           # Per-method default parameters (YAML)
 ├── loaders/                  # Unified method loaders and model patching
 │   ├── __init__.py           # Method name → loader-module dispatch
@@ -56,12 +71,12 @@ Sparse-KVCache-Experiment/
 │   └── <method>_load.py      # Loader for each remaining supported method
 ├── benchmarks/               # Unified evaluation framework
 │   ├── common.py             # Model paths, shared arguments, result-path utilities
-│   ├── local_paths.json      # Optional local model-path overrides (user-created)
-│   ├── run_runtest.py        # Run LongBench, LongBenchV2, and GSM8K smoke tests
 │   ├── longbench/            # LongBench: prediction, evaluation, prompts, scripts
 │   ├── ruler/                # RULER: generation, prediction, evaluation, scripts
 │   ├── longbenchv2/          # LongBenchV2: filtering, prediction, evaluation, scripts
 │   ├── gsm8k/                # GSM8K: prediction, evaluation, data, scripts
+│   ├── efficency_vram/      # Inference efficiency and peak GPU memory
+│   ├── memory/              # CPU resident memory during loading and inference
 │   ├── Longbench_recall/     # LongBench recall-analysis data
 │   ├── Ruler_recall/         # RULER recall-analysis data
 │   └── myinput.txt           # Up-to-256K-token input for efficiency and memory tests
@@ -79,7 +94,7 @@ Sparse-KVCache-Experiment/
 
 ## `benchmarks/`: Unified Evaluation Framework
 
-Each unified benchmark follows the same organization: a prediction script, an evaluation script, and method-specific runner scripts. Predictions are stored under each benchmark's `outputs/` directory, organized by model, method, and parameter signature; the evaluation script reads these predictions and produces scores. Default method parameters are defined in the YAML files under [`method_configs/`](method_configs/), and individual options can be overridden with `--set KEY=VALUE`. The model, dataset, context-length, and budget settings in `method_script/` or `method_scripts/` follow the paper's experimental configurations. To change an experiment, edit the arrays at the beginning of the relevant method script.
+Each accuracy benchmark follows the same organization: a prediction script, an evaluation script, and method-specific runner scripts. Predictions are stored under each benchmark's `outputs/` directory, organized by model, method, and parameter signature; the evaluation script reads these predictions and produces scores. Default method parameters are defined in the YAML files under [`method_configs/`](method_configs/), and individual options can be overridden with `--set KEY=VALUE`. The model, dataset, context-length, and budget settings in `method_script/` or `method_scripts/` follow the paper's experimental configurations. To change an experiment, edit the arrays at the beginning of the relevant method script.
 
 Run every command in this section from the repository root; none of the benchmark commands requires `cd`.
 
@@ -113,6 +128,15 @@ python benchmarks/longbench/longbench_eval.py \
 ### RULER
 
 [`benchmarks/ruler/`](benchmarks/ruler/) is a self-contained RULER synthetic-task framework. [`synthetic.yaml`](benchmarks/ruler/synthetic.yaml) defines the synthetic tasks. Data are stored at `benchmark_root/<model>/synthetic/<length>/data` and shared by all methods for the same model. Predictions and their `summary.csv` files are stored at `benchmark_root_pred/synthetic/<model>/<method>/<parameter-signature>/<length>/`; for example, `benchmark_root_pred/synthetic/llama-3.1-8b/streaming/budget-1024/65536/`. Set `RULER_BENCHMARK_ROOT` or `RULER_BENCHMARK_PRED_ROOT` to override the data or prediction root, respectively.
+
+Both roots are gitignored, so a fresh checkout has no synthetic data. Generate only the models, lengths, and tasks a run needs (the shared `<model>` names are the aliases defined in [`benchmarks/common.py`](benchmarks/common.py)):
+
+```bash
+bash benchmarks/ruler/generate_datasets.sh \
+  --models llama-3.1-8b qwen-2.5-7b-1m \
+  --lengths 4096 \
+  --tasks niah_single_1
+```
 
 To customize a RULER run, edit the `models`, `tasks`, `lengths`, and `budgets` arrays in the relevant script under [`method_scripts/`](benchmarks/ruler/method_scripts/). `overview` covers the synthetic tasks and lengths reported in the paper, while `budget` runs the budget study. These names identify the preset script only; the generic `run_experiment.sh` runner accepts a method followed by option flags, then prepares data, predicts, and evaluates in sequence.
 
@@ -177,11 +201,37 @@ python benchmarks/gsm8k/gsm8k_eval.py \
   --method snapkv --model ds-qwen-1.5b --budget 360
 ```
 
-### Efficiency, Memory, and Recall Data
+### Inference Efficiency and GPU Memory
 
-[`benchmarks/myinput.txt`](benchmarks/myinput.txt) is a long input sampled from LongBenchV2 and is used for efficiency and GPU-memory measurements. The relevant commands are documented in the experiment guide for each method.
+Run [batch_overview.sh](benchmarks/efficency_vram/scripts/batch_overview.sh) from the experiment repository root to measure **inference latency and peak GPU memory in the same run**.
 
-[`benchmarks/Longbench_recall/`](benchmarks/Longbench_recall/) contains LongBench recall data, currently for `narrativeqa` and `qasper`. [`benchmarks/Ruler_recall/`](benchmarks/Ruler_recall/) contains RULER recall data organized by model and length. These datasets support KV-cache recall, Recall@100, and attention-coverage analysis; see the relevant method documentation for scripts and parameters.
+```bash
+bash benchmarks/efficency_vram/scripts/batch_overview.sh
+```
+
+The script measures time to first token (TTFT), time per output token (TPOT), and peak GPU memory for Llama-3.1-8B-Instruct and Qwen2.5-7B-Instruct-1M. It requests batch sizes 1 and 4 across ten input lengths from 4K to 128K tokens. Each supported configuration uses one warm-up round and three measured rounds.
+
+Prepare the 4K RULER `niah_single_1` validation set for each model first. [common.sh](benchmarks/efficency_vram/scripts/common.sh) sets the model list, input paths, and output directory. Set `CUDA_VISIBLE_DEVICES` to select a GPU or `OUTPUT_ROOT` to choose a results directory.
+
+### CPU Memory
+
+The [CPU memory benchmark](benchmarks/memory/) measures the inference process's resident set size (RSS) during model loading and inference. This example compares Full Attention and SnapKV at 4K and 128K tokens using the same RULER input.
+
+```bash
+python benchmarks/memory/run_memory.py \
+  --models llama-3.1-8b --methods full_attention snapkv \
+  --batch-sizes 1 --context-lens 4096 131072 \
+  --data-file 'benchmarks/ruler/benchmark_root/{model}/synthetic/4096/data/niah_single_1/validation.jsonl' \
+  --budget 1024 --output-length 32
+```
+
+Each configuration runs in a separate process. The default summary is `benchmarks/memory/output/summary.csv`. Use a fresh `--output-root` directory to preserve previous results.
+
+### Recall Data
+
+[LongBench recall data](benchmarks/Longbench_recall/) contains 10 examples each for `narrativeqa` and `qasper`.
+
+[RULER recall data](benchmarks/Ruler_recall/) covers `fwe`, `niah_single_3`, and `vt` at 64K for `llama-3.1-8b` and `qwen-2.5-7b-1m`, with five examples per model and task. See the method guides for Recall, Recall@100, and Attention Coverage.
 
 ## `methods/`: Implementations and Paper Experiments
 
@@ -191,7 +241,7 @@ This includes not only the main accuracy experiments, but also the efficiency, p
 
 The experimental organization, scripts, and parameter descriptions for the eviction methods, including StreamingLLM, SnapKV, H2O, and Keyformer, are collected in [`methods/EVICT_EXPERIMENTS.md`](methods/EVICT_EXPERIMENTS.md).
 
-The experimental organization, scripts, and parameter descriptions for the heuristic retrieval methods, including SparQ, Quest, FlexPrefill, and XAttention, are collected in [`methods/Heuristic_EXPERIMENTS.md`](methods/Heuristic_EXPERIMENTS.md).
+The experimental organization, scripts, and parameter descriptions for the heuristic retrieval methods, including SparQ, Quest, FlexPrefill, and XAttention, are collected in [`methods/HEURISTIC_EXPERIMENT.md`](methods/HEURISTIC_EXPERIMENT.md).
 
 Each method directory also retains its original `README.md`. We have not modified these method-specific READMEs; they are provided for reference only.
 
@@ -220,3 +270,7 @@ We sincerely thank the authors and maintainers of the open-source projects that 
 | HeadKV | [FYYFU/HeadKV](https://github.com/FYYFU/HeadKV) |
 | DuoAttention | [mit-han-lab/duo-attention](https://github.com/mit-han-lab/duo-attention) |
 | MInference | [microsoft/MInference](https://github.com/microsoft/MInference) |
+
+## Quest and ClusterKV Implementation Note
+
+**Quest and ClusterKV each use separate implementations for accuracy and efficiency evaluation**, following the design of the original [Quest](https://github.com/mit-han-lab/quest) and [ClusterKV](https://github.com/sjtu-zhao-lab/ClusterKV) repositories. Use the dataset runners for accuracy. The batch overview script enables the dedicated efficiency implementations through `--efficiency-backend`.

@@ -1,7 +1,94 @@
+# Python and editor caches
 __pycache__/
-.vscode/
-build/
-*.egg-info
-*.log
-*report/
 *__pycache__*
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+**/.cache/
+.coverage
+coverage.xml
+.vscode/
+*.egg-info/
+benchmarks/memory/__pycache__/
+
+# Local Python and Conda environments
+**/.venv/
+**/venv/
+**/env/
+**/conda_env/
+
+# Local scratch paths and generated documentation
+tmp/**
+docs/**
+/cluster_config.json
+tmp.txt
+# Keep the checked-in multi-GPU / multi-batch compatibility guide.
+
+# Experiment outputs, reports, and logs
+**/output/
+**/outputs/
+**/log/
+**/logs/
+**/results/
+**/results_*/
+**/*_results/
+**/*_logs/
+*.csv
+*report/
+*report.md
+*plan.md
+*.log
+*.log.*
+*.out
+*.err
+*.stdout
+*.stderr
+*.status.tsv
+benchmarks/tradeoff/
+benchmarks/memory/output*/
+
+# Generated benchmark data and reports
+# 忽略生成的基准数据集及其产物；保留 benchmarks/ruler/data/ 等源码目录。
+benchmarks/scbench**
+methods/magicpig/models_gpu/scbench.py
+**/benchmark_root/
+**/benchmark_root_pred/
+**/generated_data/
+**/generated_datasets/
+**/dataset_cache/
+**/datasets_cache/
+benchmarks/scbench/reports/**/*.csv
+benchmarks/scbench/reports/**/*.json
+benchmarks/scbench/reports/**/*.md
+benchmarks/longbench/qwen3_32b_all_methods.status.tsv
+
+# Native and CUDA build products
+build/
+**/build-kv/
+**/cmake-build-*/
+**/dist/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/.ninja_log
+**/.ninja_deps
+*.so
+*.so.*
+*.o
+*.a
+*.dylib
+*.dll
+*.ptx
+*.cubin
+*.fatbin
+
+# Local method-specific artifacts
+# Local batch-test probes are not part of the repository. Ignoring the whole
+# directory prevents a clean checkout from receiving probe wrappers without
+# their local helper modules under docs/.
+methods/*/duo_batch_test/
+methods/x-attention/Block-Sparse-Attention
+methods/magicpig_bak/
+run.sh
+AGENTS.md

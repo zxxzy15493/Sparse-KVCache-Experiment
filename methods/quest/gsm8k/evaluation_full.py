@@ -208,7 +208,12 @@ if __name__ == "__main__":
     gsm8k_datas = load_dataset(pred_dir, args.data_file)
     # Load Model and Tokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    llm = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=dtype, device_map="cuda:0")
+    llm = AutoModelForCausalLM.from_pretrained(
+        args.model,
+        torch_dtype=dtype,
+        device_map="cuda:0",
+        attn_implementation="flash_attention_2",
+    )
     
     from evaluation.quest_qwen_attention import enable_quest_attention_eval
     enable_quest_attention_eval(llm, args)     # quest

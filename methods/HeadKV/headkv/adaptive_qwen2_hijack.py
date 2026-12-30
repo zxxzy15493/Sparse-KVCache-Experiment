@@ -26,6 +26,7 @@ from transformers.models.qwen2.modeling_qwen2 import (
 )
 
 from headkv.snapkv_utils import init_headkv,init_reason_snapkv,  DynamicCacheSplitHeadFlatten
+from headkv.snapkv_utils_sdpa import sdpa_decode_attention
 
 logger = logging.get_logger(__name__)
 
@@ -149,12 +150,39 @@ def adaptive_qwen2Model_forward(
 
     # embed positions
     hidden_states = inputs_embeds
+    position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
+
+    # Transformers 4.57 stores these dimensions on config rather than the
+    # attention modules. The legacy HeadKV kernels still read module fields.
+    for layer in self.layers:
+        attn = layer.self_attn
+        attn.num_heads = getattr(attn, "num_heads", attn.config.num_attention_heads)
+        attn.num_key_value_heads = getattr(
+            attn, "num_key_value_heads", getattr(attn.config, "num_key_value_heads", attn.num_heads)
+        )
+        attn.num_key_value_groups = getattr(
+            attn, "num_key_value_groups", attn.num_heads // attn.num_key_value_heads
+        )
+        attn.hidden_size = getattr(attn, "hidden_size", attn.config.hidden_size)
+
+    # [attn-form ablation] compute global max head length across all layers
+    # for the uniform-padding state (ATTN_FORM=2).  This is only meaningful
+    # during decode when kv_cluster.head_lens are populated.
+    if not is_prefill:
+        global_max = 0
+        for layer in self.layers:
+            attn = layer.self_attn
+            cluster = getattr(attn, "kv_cluster", None)
+            if cluster is not None and hasattr(cluster, "head_lens") and cluster.head_lens is not None:
+                global_max = max(global_max, int(cluster.head_lens.max().item()))
+        for layer in self.layers:
+            layer.self_attn._global_max_head_len = global_max
 
     # decoder layers
     all_hidden_states = () if output_hidden_states else None
     all_self_attns = () if output_attentions else None
-    next_decoder_cache = None
+    next_decoder_cache = past_key_values if use_cache else None
 
     for decoder_layer in self.layers:
         if output_hidden_states:
@@ -177,29 +205,28 @@ def adaptive_qwen2Model_forward(
                     hidden_states,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_value=past_key_values,
-                    output_attentions=output_attentions,
+                    past_key_values=past_key_values,
                     use_cache=use_cache,
                     cache_position=cache_position,
+                    position_embeddings=position_embeddings,
                 )
             else:
                 layer_outputs = decoder_layer(
                     hidden_states,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_value=past_key_values,
-                    output_attentions=output_attentions,
+                    past_key_values=past_key_values,
                     use_cache=use_cache,
                     cache_position=cache_position,
+                    position_embeddings=position_embeddings,
                 )
 
-        hidden_states = layer_outputs[0]
-
-        if use_cache:
-            next_decoder_cache = layer_outputs[2 if output_attentions else 1]
-
-        if output_attentions:
-            all_self_attns += (layer_outputs[1],)
+        if isinstance(layer_outputs, torch.Tensor):
+            hidden_states = layer_outputs
+        else:
+            hidden_states = layer_outputs[0]
+            if output_attentions and len(layer_outputs) > 1:
+                all_self_attns += (layer_outputs[1],)
 
     hidden_states = self.norm(hidden_states)
 
@@ -248,6 +275,8 @@ def adaptive_qwen2_flash_attn2_forward(
     **kwargs,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
     # NOTE: adakv
+    if past_key_value is None:
+        past_key_value = kwargs.pop("past_key_values", None)
     init_headkv(self)
     if past_key_value is not None and not isinstance(past_key_value, DynamicCacheSplitHeadFlatten):
         past_key_value = DynamicCacheSplitHeadFlatten.from_legacy_cache(past_key_value)
@@ -274,6 +303,10 @@ def adaptive_qwen2_flash_attn2_forward(
     query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
     key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
     value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+
+    if hasattr(self, "q_norm"):
+        query_states = self.q_norm(query_states)
+        key_states = self.k_norm(key_states)
     
     # ============================================================
     # ============================================================
@@ -289,17 +322,17 @@ def adaptive_qwen2_flash_attn2_forward(
         else:
             kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
     
-    cos, sin = self.rotary_emb(value_states, position_ids)
+    if position_embeddings is not None:
+        cos, sin = position_embeddings
+    else:
+        cos, sin = self.rotary_emb(value_states, position_ids)
     
     query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
     
     # ============================================================
     # ============================================================
     
-    # [SnapKV] move to ahead
-    if self.num_key_value_groups > 1:
-        key_states = repeat_kv(key_states, self.num_key_value_groups)
-        value_states = repeat_kv(value_states, self.num_key_value_groups)
+    # NOTE: repeat_kv is deferred — expanded only temporarily for update_kv (prefill) or for cache update (decode, 1 token → negligible); flash attn uses compact K/V
 
     if past_key_value is not None:
         cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
@@ -312,7 +345,13 @@ def adaptive_qwen2_flash_attn2_forward(
 
         if is_prefill:
             self.kv_seq_len = kv_seq_len
-            key_states_compress, value_states_compress = self.kv_cluster.update_kv(key_states, query_states, value_states)
+            if self.num_key_value_groups > 1:
+                _exp_k = repeat_kv(key_states, self.num_key_value_groups)
+                _exp_v = repeat_kv(value_states, self.num_key_value_groups)
+                key_states_compress, value_states_compress = self.kv_cluster.update_kv(_exp_k, query_states, _exp_v)
+                del _exp_k, _exp_v
+            else:
+                key_states_compress, value_states_compress = self.kv_cluster.update_kv(key_states, query_states, value_states)
             past_key_value.update(key_states_compress, value_states_compress, self.layer_idx, cache_kwargs)
 
             # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
@@ -364,17 +403,20 @@ def adaptive_qwen2_flash_attn2_forward(
                     dropout_p=dropout_rate,
                     causal=True,
                 )
-            attn_output = attn_output.reshape(bsz, q_len, self.hidden_size).contiguous()
+            attn_output = attn_output.reshape(bsz, q_len, self.o_proj.in_features).contiguous()
 
         else:
             self.kv_seq_len = getattr(self, "kv_seq_len", 0) + q_len
 
             cache_kwargs["head_lens"] = self.kv_cluster.head_lens
             cache_kwargs["cu_klen"] = self.kv_cluster.cu_klen
+            if self.num_key_value_groups > 1:
+                key_states = repeat_kv(key_states, self.num_key_value_groups)
+                value_states = repeat_kv(value_states, self.num_key_value_groups)
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
             # NOTE: update meta data
-            self.kv_cluster.klen_sum += self.num_heads
+            self.kv_cluster.klen_sum += bsz * self.num_heads
             self.kv_cluster.max_seqlen_k += 1
             self.kv_cluster.cu_klen += self.kv_cluster.cu_offset
             self.kv_cluster.head_lens += 1
@@ -390,24 +432,47 @@ def adaptive_qwen2_flash_attn2_forward(
             max_seqlen_q = 1
             max_seqlen_k = self.kv_cluster.max_seqlen_k
 
-            attn_output = flash_attn_varlen_func(
-                query_states,
-                key_states,
-                value_states,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                causal=True,
-            ).reshape(bsz, self.num_heads, q_len, self.head_dim)
-            attn_output = attn_output.transpose(0, 1).reshape(bsz, q_len, self.hidden_size)
+            # [attn-form ablation] decode-only switch; retained tokens and their
+            # order are unchanged.
+            #   0 (default): original varlen kernel (flash_attn_varlen_func)
+            #   1:          native SDPA, each head padded to its own max length
+            #                (kernel-control: same lengths, different backend)
+            #   2:          native SDPA, all heads padded to the global max head
+            #                length across all layers (uniform form; padded slots
+            #                are masked out).  Padding is compute-only.
+            attn_form = os.environ.get("HEADKV_ATTN_FORM", "0")
+            if attn_form in ("1", "2"):
+                target_len = (
+                    getattr(self, "_global_max_head_len", None)
+                    if attn_form == "2" else None
+                )
+                attn_output = sdpa_decode_attention(
+                    query_states, key_states, value_states,
+                    self.kv_cluster.head_lens, self.kv_cluster.cu_klen,
+                    bsz, self.num_heads, q_len, self.head_dim,
+                    target_len=target_len,
+                )
+                attn_output = attn_output.reshape(bsz, q_len, self.o_proj.in_features)
+            else:
+                attn_output = flash_attn_varlen_func(
+                    query_states,
+                    key_states,
+                    value_states,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    causal=True,
+                ).reshape(bsz, self.num_heads, q_len, self.head_dim)
+                # varlen 按 [batch, head] 排列，只交换 head 与 query 维。
+                attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, self.o_proj.in_features)
 
     attn_output = self.o_proj(attn_output)
 
     if not output_attentions:
         attn_weights = None
 
-    return attn_output, attn_weights, past_key_value
+    return attn_output, attn_weights
 
 def reason_qwen2_flash_attn2_forward(
     self,
@@ -419,6 +484,8 @@ def reason_qwen2_flash_attn2_forward(
     position_ids: Optional[torch.LongTensor] = None,
     **kwargs,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+    if past_key_value is None:
+        past_key_value = kwargs.pop("past_key_values", None)
     # NOTE: reasonkv
     # Ensure config carries model path/name expected by ReasonSnapKVCluster
     # Try multiple fallbacks so Qwen2 behaves like LLaMA when loaded differently
@@ -460,6 +527,10 @@ def reason_qwen2_flash_attn2_forward(
     query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
     key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
     value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+
+    if hasattr(self, "q_norm"):
+        query_states = self.q_norm(query_states)
+        key_states = self.k_norm(key_states)
     
     # ============================================================
     # ============================================================
@@ -475,13 +546,13 @@ def reason_qwen2_flash_attn2_forward(
         else:
             kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
     
-    cos, sin = self.rotary_emb(value_states, position_ids)
+    if position_embeddings is not None:
+        cos, sin = position_embeddings
+    else:
+        cos, sin = self.rotary_emb(value_states, position_ids)
     
     query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
-    # [SnapKV] move to ahead
-    if self.num_key_value_groups > 1:
-        key_states = repeat_kv(key_states, self.num_key_value_groups)
-        value_states = repeat_kv(value_states, self.num_key_value_groups)
+    # NOTE: repeat_kv is deferred — expanded only temporarily for update_kv (prefill) or for cache update (decode, 1 token → negligible); flash attn uses compact K/V
 
     if past_key_value is not None:
         cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
@@ -494,7 +565,13 @@ def reason_qwen2_flash_attn2_forward(
 
         if is_prefill:
             self.kv_seq_len = kv_seq_len
-            key_states_compress, value_states_compress = self.kv_cluster.update_kv(key_states, query_states, value_states)
+            if self.num_key_value_groups > 1:
+                _exp_k = repeat_kv(key_states, self.num_key_value_groups)
+                _exp_v = repeat_kv(value_states, self.num_key_value_groups)
+                key_states_compress, value_states_compress = self.kv_cluster.update_kv(_exp_k, query_states, _exp_v)
+                del _exp_k, _exp_v
+            else:
+                key_states_compress, value_states_compress = self.kv_cluster.update_kv(key_states, query_states, value_states)
             past_key_value.update(key_states_compress, value_states_compress, self.layer_idx, cache_kwargs)
 
             # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
@@ -546,17 +623,20 @@ def reason_qwen2_flash_attn2_forward(
                     dropout_p=dropout_rate,
                     causal=True,
                 )
-            attn_output = attn_output.reshape(bsz, q_len, self.hidden_size).contiguous()
+            attn_output = attn_output.reshape(bsz, q_len, self.o_proj.in_features).contiguous()
 
         else:
             self.kv_seq_len = getattr(self, "kv_seq_len", 0) + q_len
 
             cache_kwargs["head_lens"] = self.kv_cluster.head_lens
             cache_kwargs["cu_klen"] = self.kv_cluster.cu_klen
+            if self.num_key_value_groups > 1:
+                key_states = repeat_kv(key_states, self.num_key_value_groups)
+                value_states = repeat_kv(value_states, self.num_key_value_groups)
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
             # NOTE: update meta data
-            self.kv_cluster.klen_sum += self.num_heads
+            self.kv_cluster.klen_sum += bsz * self.num_heads
             self.kv_cluster.max_seqlen_k += 1
             self.kv_cluster.cu_klen += self.kv_cluster.cu_offset
             self.kv_cluster.head_lens += 1
@@ -570,17 +650,40 @@ def reason_qwen2_flash_attn2_forward(
             max_seqlen_q = 1
             max_seqlen_k = self.kv_cluster.max_seqlen_k
 
-            attn_output = flash_attn_varlen_func(query_states, key_states, value_states, cu_seqlens_q,
-                                                 cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=True).reshape(
-                bsz, self.num_heads, q_len, self.head_dim)
-            attn_output = attn_output.transpose(0, 1).reshape(bsz, q_len, self.hidden_size)
+            # [attn-form ablation] decode-only switch; retained tokens and their
+            # order are unchanged.
+            #   0 (default): original varlen kernel (flash_attn_varlen_func)
+            #   1:          native SDPA, each head padded to its own max length
+            #                (kernel-control: same lengths, different backend)
+            #   2:          native SDPA, all heads padded to the global max head
+            #                length across all layers (uniform form; padded slots
+            #                are masked out).  Padding is compute-only.
+            attn_form = os.environ.get("HEADKV_ATTN_FORM", "0")
+            if attn_form in ("1", "2"):
+                target_len = (
+                    getattr(self, "_global_max_head_len", None)
+                    if attn_form == "2" else None
+                )
+                attn_output = sdpa_decode_attention(
+                    query_states, key_states, value_states,
+                    self.kv_cluster.head_lens, self.kv_cluster.cu_klen,
+                    bsz, self.num_heads, q_len, self.head_dim,
+                    target_len=target_len,
+                )
+                attn_output = attn_output.reshape(bsz, q_len, self.o_proj.in_features)
+            else:
+                attn_output = flash_attn_varlen_func(query_states, key_states, value_states, cu_seqlens_q,
+                                                     cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=True).reshape(
+                    bsz, self.num_heads, q_len, self.head_dim)
+                # 保持请求顺序，避免把不同样本的 head 混排到同一个输出。
+                attn_output = attn_output.transpose(1, 2).reshape(bsz, q_len, self.o_proj.in_features)
 
     attn_output = self.o_proj(attn_output)
 
     if not output_attentions:
         attn_weights = None
 
-    return attn_output, attn_weights, past_key_value
+    return attn_output, attn_weights
 
 def prepare_inputs_for_generation_qwen2(
     self,
@@ -629,4 +732,10 @@ def prepare_inputs_for_generation_qwen2(
     )
     if num_logits_to_keep is not None:
         model_inputs["num_logits_to_keep"] = num_logits_to_keep
+        model_inputs["logits_to_keep"] = num_logits_to_keep
+    else:
+        # Force logits_to_keep=1 during prefill — only compute the last logit,
+        # avoiding the full [bsz,seq,vocab] tensor (~2004MiB at seq=8192)
+        model_inputs["num_logits_to_keep"] = 1
+        model_inputs["logits_to_keep"] = 1
     return model_inputs

@@ -137,7 +137,7 @@ def new_attention_forward(
   hidden_states: torch.Tensor,
   attention_mask: Optional[torch.Tensor] = None,
   position_ids: Optional[torch.LongTensor] = None,
-  past_key_value: Optional[Cache] = None,
+  past_key_values: Optional[Cache] = None,
   output_attentions: bool = False,
   use_cache: bool = False,
   cache_position: Optional[torch.LongTensor] = None,
@@ -145,7 +145,9 @@ def new_attention_forward(
     Tuple[torch.Tensor, torch.Tensor]
   ] = None, # will become mandatory in v4.46
   **kwargs,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+  past_key_value = kwargs.pop("past_key_value", past_key_values)
+
   bsz, q_len, _ = hidden_states.size()
 
   query_states = self.q_proj(hidden_states)
@@ -242,7 +244,7 @@ def new_attention_forward(
   if not output_attentions:
     attn_weights = None
 
-  return attn_output, attn_weights, past_key_value
+  return attn_output, attn_weights
 
 
 def build_chat_prompt(prompt: str, model_name: str) -> str:
@@ -424,6 +426,8 @@ def main():
 
   for name, module in model.named_modules():
     if name.split(".")[-1] == "self_attn":
+      module.num_heads = getattr(module, "num_heads", module.config.num_attention_heads)
+      module.num_key_value_heads = getattr(module, "num_key_value_heads", module.config.num_key_value_heads)
       layer_idx = int(name.split(".")[2])
       module.method = args.method
       module.xattn_stride = args.stride

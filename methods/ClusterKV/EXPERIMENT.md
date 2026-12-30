@@ -13,6 +13,8 @@ lengths.
 
 LongBench files: `run_longbench_overview.sh`,
 `accuracy/LongBench/mypred.py`, and `accuracy/LongBench/eval.py`.
+GLM generation and legacy cache compatibility are applied by
+`accuracy/patch.py`.
 
 ```bash
 cd methods/ClusterKV

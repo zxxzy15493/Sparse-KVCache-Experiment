@@ -1,9 +1,12 @@
-from benchmarks.common import method_defaults, parse_set
-
-import torch    
 import sys
 from argparse import Namespace
 from pathlib import Path
+
+import torch
+
+from benchmarks.common import method_defaults, parse_set
+from loaders.chunked_post_ffn import enable_chunked_post_ffn
+
 
 def load_model_and_tokenizer(args):
     """Load model with MInference sparse attention patch."""
@@ -50,4 +53,6 @@ def load_model_and_tokenizer(args):
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
     tokenizer.pad_token = tokenizer.eos_token
+    enable_chunked_post_ffn(model)
+
     return model, tokenizer

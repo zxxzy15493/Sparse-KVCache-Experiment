@@ -202,69 +202,55 @@ def vertical_slash_sparse_attention(
         avg_recall = 0.0
         weight_ratio = 0.0
 
-        # 1. 获取因果掩码 (保持原逻辑，统一使用 device)
         arange = torch.arange(context_size, device=device)
         MASK = (arange[None, None, :, None] < arange[None, None, None, :])
         
-        # 2. 计算 Attention Score 和 Weights
         attn_score = query @ key.transpose(-1, -2) * (head_dim ** -0.5)
         attn_score = torch.masked_fill(attn_score, MASK, -torch.inf)
         attn_weights = torch.softmax(attn_score, dim=-1, dtype=torch.bfloat16)
         
-        # 3. 提取需要计算的有效部分 (从 k_top 到末尾)，避免后续重复切片
         valid_scores = attn_score[0, 0, k_top:, :]      # Shape: [N, context_size]
         valid_weights = attn_weights[0, 0, k_top:, :]   # Shape: [N, context_size]
         
-        del attn_score, attn_weights  # 释放内存
+        del attn_score, attn_weights
 
         v_idx_flat = v_idx[0, 0, :]
         s_idx_flat = s_idx[0, 0, :]
         
-        # 4. 【核心优化】构建 O(1) 查找的布尔掩码，替代昂贵的 torch.isin
-        # 处理 v_idx (绝对索引)
         mask_v = torch.zeros(context_size, dtype=torch.bool, device=device)
         mask_v[v_idx_flat] = True
         
-        del v_idx_flat   # 释放内存
+        del v_idx_flat
 
-        # 处理 s_idx (相对偏移量，最大可能为 context_size)
         mask_s = torch.zeros(context_size, dtype=torch.bool, device=device)
         mask_s[s_idx_flat] = True
         
-        del s_idx_flat  # 释放内存
+        del s_idx_flat
 
-        # 5. 向量化计算 TopK 及 Token Recall
         topk_indices = valid_scores.topk(k_top, dim=-1).indices # Shape: [N, k_top]
         
-        # hit_v: 直接利用布尔数组索引，极快
         hit_v = mask_v[topk_indices] # Shape: [N, k_top]
         
-        # hit_s: 计算 line - topk_indices，并查表
         lines = torch.arange(k_top, context_size, device=device).unsqueeze(1) # Shape: [N, 1]
         topK_s = lines - topk_indices # Shape: [N, k_top]
 
-        del topk_indices, valid_scores  # 释放内存
+        del topk_indices, valid_scores
 
         
         hit_s = torch.zeros_like(topK_s, dtype=torch.bool)
         hit_s = mask_s[topK_s]
 
-        # 计算平均 Token Recall
         recall_token_n = (hit_v | hit_s).sum(dim=-1) # Shape: [N]
         avg_recall = (recall_token_n / k_top).mean().item()
         
-        del topK_s, hit_v, hit_s, recall_token_n  # 释放内存
+        del topK_s, hit_v, hit_s, recall_token_n
 
-
-        # 6. 向量化计算 Weight Recall
-        # 构建 [N, context_size] 的偏移量匹配矩阵
         col_indices = torch.arange(context_size, device=device).unsqueeze(0) # Shape: [1, context_size]
         diff_matrix = lines - col_indices # Shape: [N, context_size]
         
         mask_s_matrix = torch.zeros_like(diff_matrix, dtype=torch.bool)
         mask_s_matrix = mask_s[diff_matrix]
         
-        # 合并命中条件: 列索引在 v_idx 中，或者 (line - 列索引) 在 s_idx 中
         hit_weight_matrix = mask_v.unsqueeze(0) | mask_s_matrix # Shape: [N, context_size]
         
         total_recall_weight = (valid_weights * hit_weight_matrix).sum().item()

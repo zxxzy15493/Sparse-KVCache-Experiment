@@ -24,6 +24,11 @@ def parse_args(args=None):
     parser.add_argument("--task", type=str, help="task name", default=None)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--data_idx", type=int, default=None)
+    parser.add_argument(
+        "--data_dir",
+        default=os.environ.get("RECALL_DATA_DIR", "./recall_data"),
+        help="Directory containing local LongBench recall JSONL files.",
+    )
     return parser.parse_args(args)
 
 
@@ -236,7 +241,7 @@ if __name__ == "__main__":
                     out_path = f"{res_dir}/{model_name}/{dataset}.jsonl"
             else:
                 # data = load_dataset("THUDM/LongBench", f"{dataset}", split="test")
-                data_file = f"./recall_data/{dataset}.jsonl"
+                data_file = os.path.join(args.data_dir, f"{dataset}.jsonl")
                 data = load_dataset("json", data_files=data_file, split="train")
                 res_dir = "debug" if args.debug or args.data_idx is not None else "pred"
                 if not os.path.exists(f"{res_dir}/{model_name}"):

@@ -40,6 +40,8 @@ def main(args):
     model, tokenizer = load(model_key, args)
     
     if args.enable_h2o_cache:
+        # The paper measures peak memory with unchunked attention scoring.
+        args.kv_score_chunk_size = 0
         enable_h2o(model, args)
 
     with open(args.data_root, "r", encoding="utf-8") as f:
@@ -62,8 +64,6 @@ def main(args):
     current_input_ids = input_ids
 
     torch.cuda.memory.reset_peak_memory_stats()
-    if hasattr(torch.cuda.memory, "_record_memory_history"):
-        torch.cuda.memory._record_memory_history()
 
     with torch.no_grad():
         for i in range(args.out_len):

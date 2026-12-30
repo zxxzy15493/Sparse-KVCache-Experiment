@@ -1,4 +1,3 @@
-# !/bin/bash
 # bash gsm8k_run.sh llama-3.1-8b RetroInfer Full_Flash_Attn 1024 0 gsm8k-simple
 # bash gsm8k_run.sh qwen2.5-7b RetroInfer Full_Flash_Attn 1024 0 gsm8k-simple
 

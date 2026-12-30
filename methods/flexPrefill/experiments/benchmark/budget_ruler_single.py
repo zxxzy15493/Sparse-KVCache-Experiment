@@ -23,6 +23,7 @@ import importlib
 from transformers import AutoTokenizer, AutoModelForCausalLM
 import json
 import os
+import subprocess
 from flex_prefill import patch_model
 from utils import (
     seed_everything,
@@ -203,8 +204,7 @@ def main():
         else:
             raise ValueError(f"Unknown model type in model_name: {model_name}")
 
-        os.makedirs(os.path.join(save_dir, length,"budget"), exist_ok=True)
-        pred_file = os.path.join(save_dir, length, f"{task}.jsonl")
+        os.makedirs(os.path.join(save_dir, length, "budget"), exist_ok=True)
 
         # Load data
         data = read_manifest(task_file)
@@ -214,7 +214,7 @@ def main():
         loader = accelerator.prepare_data_loader(loader)
         model.config.task=task
     
-        pred_file = os.path.join(save_dir, length, "budget",f"{task}.jsonl")
+        pred_file = os.path.join(save_dir, length, "budget", f"{task}.jsonl")
         def get_output(index, input, outputs, others, truncation, length_val):
             try:
                 if args.chat:
@@ -281,9 +281,9 @@ def main():
                     return None
             except Exception as e:
                 print(
-                    f"[WARN] get_output failed at task={task}, length={length}, index={index}, err={e}"
+                    f"[Error] get_output failed at task={task}, length={length}, index={index}, err={e}"
                 )
-                return None
+                raise
 
         if len(loader) == 0:
             print(f"[INFO] No samples to run for task={task}, length={length}")
@@ -357,15 +357,14 @@ def main():
 
     for length in all_length:
         if accelerator.is_main_process:
-            pred_dir = os.path.join(save_dir, length)
+            pred_dir = os.path.join(save_dir, length, "budget")
             evaluate_py = os.path.join(
                 flex_root, "experiments", "benchmark", "ruler", "eval", "evaluate.py"
             )
-            cmd = (
-                f"{sys.executable} {evaluate_py} "
-                f"--data_dir {pred_dir} --benchmark synthetic"
+            subprocess.run(
+                [sys.executable, evaluate_py, "--data_dir", pred_dir, "--benchmark", "synthetic"],
+                check=True,
             )
-            os.system(cmd)
         accelerator.wait_for_everyone()
 
 

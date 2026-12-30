@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Extract GSM8K answers from `pred` and evaluate accuracy.
 
 Many prediction jsonl files in this repo include a full model output in `pred`,

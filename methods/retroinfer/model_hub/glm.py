@@ -85,61 +85,38 @@ class GlmModel(LLM):
         return rotary_cache.to(device=device, dtype=self.dtype, non_blocking=True)
 
     def init_model(self):
-        hf_glm = AutoModelForCausalLM.from_pretrained(
-            self.model_name,
+        hf_glm = self._load_checkpoint(
+            AutoModelForCausalLM,
+            layer_prefix="transformer.encoder.layers",
+            root_modules=(
+                "transformer.embedding",
+                "transformer.encoder.final_layernorm",
+                "transformer.output_layer",
+                "transformer.rotary_pos_emb",
+            ),
             torch_dtype=self.dtype,
-            trust_remote_code=True
+            trust_remote_code=True,
         )
+        root_device = self.layer_mapping["0"]
 
-        self.num_gpus = torch.cuda.device_count() if self.device_map == 'auto' else 1
-        if self.device_map == 'auto' and self.num_gpus == 1:
-            self.device_map = 'cuda:0'
+        transformer = hf_glm.transformer
+        self.embed_tokens = transformer.embedding.word_embeddings.weight.detach()
+        self.lm_head = transformer.output_layer.weight.detach()
+        self.norm_weight = transformer.encoder.final_layernorm.weight.detach()
+        self.norm_variance_epsilon = transformer.encoder.final_layernorm.eps
 
-        if self.device_map != "auto":
-            self.layer_mapping = {}
-            for ldx in range(0, self.num_layers):
-                self.layer_mapping.update({str(ldx): self.device_map})
+        self.position_ids = torch.arange(self.max_length, device=root_device)
+        self.rotary_cache = self._set_rotary_cache(transformer.rotary_pos_emb, root_device)
 
-            self.embed_tokens = hf_glm.transformer.embedding.word_embeddings.weight.detach().to(self.device_map, non_blocking=True)
-            self.lm_head = hf_glm.transformer.output_layer.weight.detach().to(self.device_map, non_blocking=True)
+        self.layers = []
+        hf_layers = transformer.encoder.layers
+        for index in range(self.num_layers):
+            layer = GlmLayer(index, device=self.layer_mapping[str(index)])
+            layer.init_layer(hf_layers[index])
+            self.layers.append(layer)
+            hf_layers[index] = None
 
-            self.norm_weight = hf_glm.transformer.encoder.final_layernorm.weight.detach().to(self.device_map, non_blocking=True)
-            self.norm_variance_epsilon = hf_glm.transformer.encoder.final_layernorm.eps
-
-            self.position_ids = torch.arange(0, self.max_length).to(self.device_map, non_blocking=True)
-            self.rotary_cache = self._set_rotary_cache(hf_glm.transformer.rotary_pos_emb, self.device_map)
-
-            self.layers = []
-            for idx, hf_glm_layer in enumerate(hf_glm.transformer.encoder.layers):
-                glm_layer = GlmLayer(idx, device=self.device_map)
-                glm_layer.init_layer(hf_glm_layer)
-                self.layers.append(glm_layer)
-                hf_glm.transformer.encoder.layers[idx] = None
-        else:
-            self.gpu_ids = list(range(self.num_gpus))
-            self.layer_interval = (self.num_layers + self.num_gpus - 1) // self.num_gpus
-            self.layer_mapping = {}
-            for ldx in range(0, self.num_layers):
-                self.layer_mapping.update({str(ldx): f'cuda:{ldx // self.layer_interval}'})
-
-            first_device = f'cuda:{self.gpu_ids[0]}'
-            self.embed_tokens = hf_glm.transformer.embedding.word_embeddings.weight.detach().to(first_device, non_blocking=True)
-            self.lm_head = hf_glm.transformer.output_layer.weight.detach().to(first_device, non_blocking=True)
-
-            self.norm_weight = hf_glm.transformer.encoder.final_layernorm.weight.detach().to(first_device, non_blocking=True)
-            self.norm_variance_epsilon = hf_glm.transformer.encoder.final_layernorm.eps
-
-            self.position_ids = torch.arange(0, self.max_length).to(first_device, non_blocking=True)
-            self.rotary_cache = self._set_rotary_cache(hf_glm.transformer.rotary_pos_emb, first_device)
-
-            self.layers = []
-            for ldx, hf_glm_layer in enumerate(hf_glm.transformer.encoder.layers):
-                glm_layer = GlmLayer(ldx, device=self.layer_mapping[str(ldx)])
-                glm_layer.init_layer(hf_glm_layer)
-                self.layers.append(glm_layer)
-                hf_glm.transformer.encoder.layers[ldx] = None
-
-        del hf_glm
+        del transformer, hf_glm
         gc.collect()
         torch.cuda.empty_cache()
 

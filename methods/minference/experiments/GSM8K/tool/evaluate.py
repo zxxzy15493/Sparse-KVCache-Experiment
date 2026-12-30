@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Evaluate GSM8K prediction jsonl(s) and report accuracy.
 
 Input jsonl line format (at minimum):

@@ -39,7 +39,7 @@ for BUDGET in "${BUDGETS[@]}"; do
         if [ $? -eq 0 ]; then
             echo -e "\n$DATASET (budget=$BUDGET) success"
         else
-            echo -e "\n$DATASET (budget=$BUDGET) fail！"
+            echo -e "\n$DATASET (budget=$BUDGET) fail!"
         fi
     done
 done

@@ -220,6 +220,9 @@ def run_evaluation_per_task(task_config: dict, predictions_file: str, verbose: i
 
 
 def write_evaluation(results: dict):
+    if not results:
+        raise ValueError(f"No matching prediction files were evaluated in: {args.data_dir}")
+
     tasks = list(results.keys())
     score = [results[task]['score'] for task in tasks]
     nulls = [results[task]['nulls'] for task in tasks]

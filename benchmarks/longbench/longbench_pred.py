@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -17,7 +18,7 @@ from datasets import load_dataset
 from tqdm import tqdm
 
 from benchmarks.common import (
-    METHODS, MODELS,
+    METHODS, MODEL_CHOICES,
     model_context_length,
     model_family,
     method_defaults,
@@ -40,7 +41,7 @@ CHAT_DATASETS = set(DEFAULT_DATASETS) - {"trec", "triviaqa", "samsum", "lsht", "
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unified LongBench predictor")
     parser.add_argument("--method", choices=METHODS, default="pqcache")
-    parser.add_argument("--model", choices=MODELS, default="llama-3.1-8b")
+    parser.add_argument("--model", choices=MODEL_CHOICES, default="llama-3.1-8b")
     parser.add_argument("--datasets", nargs="+", default=None)
     parser.add_argument("--dataset", nargs="+", default=None)
     parser.add_argument("--experiment", default="default")
@@ -98,18 +99,58 @@ def truncate_prompt(tokenizer, prompt: str, max_context_length: int, family: str
         tokens[-(max_context_length - first):], skip_special_tokens=True
     )
 
-
+## raw + nothink
 def build_chat(tokenizer, prompt: str, dataset: str) -> str:
-    if dataset not in CHAT_DATASETS or not getattr(tokenizer, "chat_template", None):
+    is_qwen3 = "qwen3" in getattr(tokenizer, "name_or_path", "").lower()
+    if dataset not in CHAT_DATASETS:
+        if is_qwen3:
+            # Preserve LongBench's raw prompt and prefill an empty thinking block.
+            return prompt + "<think>\n\n</think>\n\n"
         return prompt
-    return tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=False)
+    if not getattr(tokenizer, "chat_template", None):
+        return prompt
+    kwargs = {}
+    # Qwen3's default template enables its thinking mode.  LongBench expects a
+    # direct answer, so disable it while preserving older Qwen templates.
+    if is_qwen3:
+        kwargs["enable_thinking"] = False
+    try:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=False, **kwargs
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=False)
+
+# template + nothink
+# def build_chat(tokenizer, prompt: str, dataset: str) -> str:
+#     is_qwen3 = "qwen3" in getattr(tokenizer, "name_or_path", "").lower()
+#     # Qwen3 needs the chat template even on LongBench's raw-prompt tasks so
+#     # enable_thinking=False takes effect.
+#     if dataset not in CHAT_DATASETS and not is_qwen3:
+#         return prompt
+#     if not getattr(tokenizer, "chat_template", None):
+#         return prompt
+#     kwargs = {}
+#     # Qwen3's default template enables its thinking mode.  LongBench expects a
+#     # direct answer, so disable it while preserving older Qwen templates.
+#     if is_qwen3:
+#         kwargs["enable_thinking"] = False
+#     try:
+#         return tokenizer.apply_chat_template(
+#             [{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=False, **kwargs
+#         )
+#     except TypeError:
+#         if is_qwen3:
+#             raise
+#         return tokenizer.apply_chat_template([{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=False)
 
 
 def post_process(prediction: str, model_name: str) -> str:
-    if model_name.startswith("glm-"):
+    normalized_model_name = model_name.lower()
+    if normalized_model_name.startswith("glm-") or "/glm" in normalized_model_name:
         return prediction.split("Assistant:")[-1]
-    if "qwen" in model_name:
-        return prediction.split("<|im_end|>")[0].split("<|im_start|>")[-1].strip()
+    # if "qwen" in normalized_model_name:
+    #     return prediction.split("<|im_end|>")[0].split("<|im_start|>")[-1].strip()
     return prediction
 
 
@@ -161,6 +202,11 @@ def run(args: argparse.Namespace) -> list[Path]:
             completed = sum(1 for _ in path.open(encoding="utf-8")) if path.exists() else 0
             if completed >= len(data):
                 paths.append(path)
+                if args.method == "magicpig":
+                    model = None
+                    tokenizer = None
+                    gc.collect()
+                    torch.cuda.empty_cache()
                 continue
             with path.open("a", encoding="utf-8") as handle:
                 for item in tqdm(data.select(range(completed, len(data))), desc=dataset):
@@ -190,11 +236,16 @@ def run(args: argparse.Namespace) -> list[Path]:
                     handle.flush()
             paths.append(path)
             if args.method == "magicpig":
-                del model, tokenizer
+                model = None
+                tokenizer = None
+                gc.collect()
+                torch.cuda.empty_cache()
     finally:
         if getattr(args, "_cleanup", None):
             args._cleanup()
-        del model, tokenizer
+        model = None
+        tokenizer = None
+        gc.collect()
         torch.cuda.empty_cache()
     return paths
 

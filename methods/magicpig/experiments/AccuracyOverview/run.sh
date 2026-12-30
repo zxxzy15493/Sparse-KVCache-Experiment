@@ -1,5 +1,3 @@
-#!/bin/bash
-
 # =============================================================================
 # Accuracy Experiment Commands
 # Generated from method_configs/magicpig.yaml

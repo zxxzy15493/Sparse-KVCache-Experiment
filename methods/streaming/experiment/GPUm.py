@@ -65,8 +65,6 @@ def main(args):
     current_input_ids = input_ids
 
     torch.cuda.memory.reset_peak_memory_stats()
-    if hasattr(torch.cuda.memory, "_record_memory_history"):
-        torch.cuda.memory._record_memory_history()
 
     with torch.no_grad():
         for i in range(args.out_len):
